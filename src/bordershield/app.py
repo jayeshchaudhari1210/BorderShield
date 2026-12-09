@@ -2,13 +2,18 @@
 import base64
 import csv
 import hashlib
+import ipaddress
 import io
 import json
 import logging
 import re
+import socket
 import sqlite3
 import tempfile
+from email.message import Message
 from pathlib import Path, PurePosixPath
+from urllib.parse import unquote, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
 import streamlit as st
@@ -25,6 +30,7 @@ from bordershield.vision import VideoInput
 VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".webm"}
 MODEL_EXTENSIONS = {".pt"}
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+MAX_URL_VIDEO_BYTES = 200 * 1024 * 1024
 DATA_DIR = Path("data")
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -100,15 +106,107 @@ def _store_upload(uploaded, kind: str, data_dir: Path = DATA_DIR) -> Path:
     return destination
 
 
+def _validate_video_url(url: str) -> str:
+    parsed = urlsplit(url.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("Enter a direct http:// or https:// video URL.")
+    if parsed.username or parsed.password:
+        raise ValueError("Video URLs with embedded usernames or passwords are not supported.")
+    hostname = parsed.hostname.rstrip(".").lower()
+    if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith(".local"):
+        raise ValueError("Local and private-network URLs are not supported.")
+    try:
+        addresses = {ipaddress.ip_address(hostname)}
+    except ValueError:
+        try:
+            addresses = {
+                ipaddress.ip_address(item[4][0].split("%", 1)[0])
+                for item in socket.getaddrinfo(
+                    hostname, parsed.port or (443 if parsed.scheme == "https" else 80),
+                    type=socket.SOCK_STREAM,
+                )
+            }
+        except OSError as exc:
+            raise ValueError(f"Could not resolve video host: {exc}") from exc
+    if not addresses or any(not address.is_global for address in addresses):
+        raise ValueError("Video URL must resolve to a public internet address.")
+    return parsed.geturl()
+
+
+class _PublicVideoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_video_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _download_video_url(url: str, data_dir: Path = DATA_DIR) -> Path:
+    safe_url = _validate_video_url(url)
+    request = Request(safe_url, headers={"User-Agent": "BorderShield/1.0", "Accept": "video/*,application/octet-stream"})
+    opener = build_opener(_PublicVideoRedirect())
+    directory = data_dir / "uploads" / "videos"
+    directory.mkdir(parents=True, exist_ok=True)
+    temporary_name = None
+    destination = None
+    try:
+        with opener.open(request, timeout=20) as response:
+            content_type = response.headers.get_content_type().lower()
+            if content_type == "text/html" or content_type.startswith("text/"):
+                raise ValueError("That URL returned a web page, not a directly downloadable video file.")
+            declared_size = response.headers.get("Content-Length")
+            if declared_size and int(declared_size) > MAX_URL_VIDEO_BYTES:
+                raise ValueError("Video URL exceeds the 200 MB download limit.")
+
+            disposition = Message()
+            disposition["content-disposition"] = response.headers.get("Content-Disposition", "")
+            filename = disposition.get_filename()
+            if not filename:
+                filename = unquote(Path(urlsplit(response.geturl()).path).name)
+            suffix = Path(filename).suffix.lower()
+            if suffix not in VIDEO_EXTENSIONS:
+                if not content_type.startswith("video/"):
+                    raise ValueError("URL is not a direct video download. Use a direct video file link.")
+                suffix = {"video/quicktime": ".mov", "video/x-msvideo": ".avi",
+                          "video/webm": ".webm", "video/x-matroska": ".mkv"}.get(content_type, ".mp4")
+            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(filename).name).strip(".-") or f"video{suffix}"
+            safe_name = f"{Path(safe_name).stem}{suffix}"
+            digest = hashlib.sha256(safe_url.encode("utf-8")).hexdigest()[:16]
+            destination = directory / f"{digest}-{safe_name}"
+            if not destination.is_file():
+                total = 0
+                with tempfile.NamedTemporaryFile(dir=directory, prefix=".url-video-", delete=False) as temporary:
+                    temporary_name = temporary.name
+                    while chunk := response.read(1024 * 1024):
+                        total += len(chunk)
+                        if total > MAX_URL_VIDEO_BYTES:
+                            raise ValueError("Video URL exceeds the 200 MB download limit.")
+                        temporary.write(chunk)
+                if total == 0:
+                    raise ValueError("The URL returned an empty file.")
+                Path(temporary_name).replace(destination)
+                temporary_name = None
+                try:
+                    preview(destination)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    destination.unlink(missing_ok=True)
+                    raise ValueError(f"The downloaded file is not a readable video: {exc}") from exc
+        return destination
+    finally:
+        if temporary_name is not None:
+            Path(temporary_name).unlink(missing_ok=True)
+
+
 def _select_file(kind: str, data_dir: Path, preferred_path: str = "",
                  disabled: bool = False) -> tuple[str | None, str | None]:
     files = _library_files(kind, data_dir)
     mode_key = f"{kind}_selection_mode"
-    default_mode = "Local library" if files else "Upload"
+    modes = ["Local library", "Browse local file", "Enter local path", "Video URL"] if kind == "video" else [
+        "Local library", "Upload",
+    ]
+    default_mode = "Local library" if files else ("Browse local file" if kind == "video" else "Upload")
     mode = st.radio(
         "Video source" if kind == "video" else "Model source",
-        ["Local library", "Upload"],
-        index=0 if default_mode == "Local library" else 1,
+        modes,
+        index=modes.index(default_mode),
         horizontal=True,
         key=mode_key,
         disabled=disabled,
@@ -136,9 +234,56 @@ def _select_file(kind: str, data_dir: Path, preferred_path: str = "",
         selected = files[label]
         return str(selected), selected.name
 
+    if kind == "video" and mode == "Enter local path":
+        local_path = st.text_input(
+            "Local video path (referenced in place)", key="video_local_path", disabled=disabled,
+            placeholder="/path/to/video.mp4",
+            help="The app reads this file directly and does not copy it. In Docker, enter a path mounted into the container.",
+        ).strip()
+        if not local_path:
+            return None, None
+        path = Path(local_path).expanduser()
+        if path.suffix.lower() not in VIDEO_EXTENSIONS:
+            st.error("Choose a video file with a supported extension.")
+            return None, None
+        if not path.is_file():
+            st.error("That local video path does not exist or cannot be read.")
+            return None, None
+        return str(path.resolve()), path.name
+
+    if kind == "video" and mode == "Video URL":
+        url = st.text_input(
+            "Direct video URL", key="video_url", disabled=disabled,
+            placeholder="https://example.com/security-clip.mp4",
+            help="Direct HTTP or HTTPS video file links only; web pages and streaming pages are not downloadable video files.",
+        ).strip()
+        cached = st.session_state.get("video_url_cache")
+        if st.button("Download and verify video", key="download_video_url", disabled=disabled or not url):
+            try:
+                with st.spinner("Downloading and checking the video…"):
+                    local_video = _download_video_url(url, data_dir)
+                st.session_state.video_url_cache = (url, str(local_video))
+                st.session_state.video_url_error = None
+                st.success("Video downloaded and checked. BorderShield will use its local copy.")
+            except (OSError, RuntimeError, ValueError) as exc:
+                st.session_state.video_url_cache = None
+                st.session_state.video_url_error = (url, str(exc))
+                _log_exception(data_dir, "Could not download video URL", exc)
+        cached = st.session_state.get("video_url_cache")
+        if cached and cached[0] == url and Path(cached[1]).is_file():
+            local_video = Path(cached[1])
+            st.caption(f"Ready from local copy · {local_video.name}")
+            return str(local_video), local_video.name
+        error = st.session_state.get("video_url_error")
+        if error and error[0] == url:
+            st.error(f"Could not use this video URL · {error[1]}")
+        elif url:
+            st.caption("Download and verify the video before starting monitoring.")
+        return None, None
+
     extensions = sorted(VIDEO_EXTENSIONS if kind == "video" else MODEL_EXTENSIONS)
     uploaded = st.file_uploader(
-        "Upload one video" if kind == "video" else "Upload one local .pt model",
+        "Browse for a video file" if kind == "video" else "Upload one local .pt model",
         type=[extension[1:] for extension in extensions],
         accept_multiple_files=False,
         key=f"{kind}_upload",
@@ -384,12 +529,14 @@ def _render_zone_editor(image_data: str, drafts: list[dict], active: dict, gener
     response = component(
         image=image_data,
         zone_id=active["zone_id"],
+        zone_name=active["name"],
         vertices=active["vertices"],
         other_zones=[
             {"zone_id": item["zone_id"], "name": item["name"], "vertices": item["vertices"]}
             for item in drafts if item["zone_id"] != active["zone_id"] and item["confirmed"]
         ],
-        locked=False,
+        confirmed=active["confirmed"],
+        locked=active["confirmed"],
         key=f"zone-editor-{generation}-{active['zone_id']}",
         default=None,
     )
@@ -398,6 +545,8 @@ def _render_zone_editor(image_data: str, drafts: list[dict], active: dict, gener
     vertices = response.get("vertices")
     if not isinstance(vertices, list):
         return "Zone editor returned invalid points. Clear the polygon and try again."
+    if active["confirmed"]:
+        return None
     active["vertices"] = vertices
     if not response.get("confirmed"):
         active["confirmed"] = False
@@ -618,8 +767,10 @@ def main():
                         picker_key = "active-zone-picker-" + "-".join(zone_ids)
                         selected_zone_id = zone_controls[0].selectbox(
                             "Restricted zone", zone_ids, index=zone_ids.index(active_id),
-                            format_func=lambda value: next(item["name"] for item in drafts
-                                                           if item["zone_id"] == value),
+                            format_func=lambda value: next(
+                                f"{item['name']} · {'saved' if item['confirmed'] else 'draft'}"
+                                for item in drafts if item["zone_id"] == value
+                            ),
                             key=picker_key,
                         )
                         if selected_zone_id != active_id:
@@ -628,15 +779,17 @@ def main():
                         active["name"] = zone_controls[1].text_input(
                             "Zone name", value=active["name"], key=f"zone-name-{active['zone_id']}", max_chars=64,
                         ).strip()
-                        if zone_controls[2].button(
-                            "Add zone", disabled=len(drafts) >= MAX_ZONES, key="add_zone",
+                        if active["confirmed"] and zone_controls[2].button(
+                            "Add another zone", disabled=len(drafts) >= MAX_ZONES, key="add_another_zone",
                         ):
                             new_zone = _new_zone_record(len(drafts) + 1)
                             drafts.append(new_zone)
                             st.session_state.active_zone_id = new_zone["zone_id"]
                             st.rerun()
+                        remove_label = "Delete zone" if active["confirmed"] else "Discard draft"
                         if zone_controls[3].button(
-                            "Delete zone", disabled=len(drafts) <= 1, key="delete_zone",
+                            remove_label, disabled=len(drafts) <= 1,
+                            key=f"remove_zone-{active['zone_id']}",
                         ):
                             drafts.remove(active)
                             st.session_state.active_zone_id = drafts[0]["zone_id"]
@@ -651,8 +804,11 @@ def main():
                             if error:
                                 st.error(f"Zone not saved · {error}")
                             elif active["confirmed"]:
-                                st.success(f"{active['name']} is ready")
-                        st.caption(f"{len(drafts)} of {MAX_ZONES} zones · max 64 corners per zone")
+                                st.success(f"{active['name']} saved · add another zone or start monitoring")
+                            elif len(active["vertices"]) < 3:
+                                st.caption("Select at least three points on the image, then choose Add zone.")
+                        saved_count = sum(item["confirmed"] for item in drafts)
+                        st.caption(f"{saved_count} saved · {MAX_ZONES} zone limit · up to 64 points per zone")
                     else:
                         st.info("Add a restricted zone to start drawing.")
 
@@ -670,10 +826,15 @@ def main():
                 ready_zones = []
                 validation_error = None
                 try:
-                    if not drafts or any(not item.get("confirmed") for item in drafts):
-                        raise ValueError("Draw and save every restricted zone before starting.")
+                    saved_drafts = [item for item in drafts if item.get("confirmed")]
+                    pending_with_points = [item for item in drafts
+                                           if not item.get("confirmed") and item.get("vertices")]
+                    if pending_with_points:
+                        raise ValueError("Add the in-progress polygon as a zone or discard it before starting.")
+                    if not saved_drafts:
+                        raise ValueError("Draw at least three points and select Add zone to save a restricted zone.")
                     ready_zones = [Zone(tuple(tuple(point) for point in item["vertices"]),
-                                        item["zone_id"], item["name"]) for item in drafts]
+                                        item["zone_id"], item["name"]) for item in saved_drafts]
                     if (len({item.name.casefold() for item in ready_zones}) != len(ready_zones)
                             or len({item.zone_id for item in ready_zones}) != len(ready_zones)):
                         raise ValueError("Restricted zone IDs and names must be unique.")
@@ -681,12 +842,14 @@ def main():
                     validation_error = str(exc)
 
                 actions = st.columns([1, 2])
-                if not source_ready:
-                    actions[1].caption("Choose a working source and wait for its preview.")
-                elif not model_path:
-                    actions[1].caption("Choose model weights before starting.")
-                elif validation_error:
-                    actions[1].caption(validation_error)
+                readiness = [
+                    "Source ready" if source_ready else "Choose a working source and wait for its preview",
+                    "Model selected" if model_path else "Select local model weights",
+                    f"{len(ready_zones)} zone(s) saved" if ready_zones else "Save at least one zone",
+                ]
+                if validation_error:
+                    readiness.append(validation_error)
+                actions[1].caption(" · ".join(readiness))
                 if actions[0].button(
                     "Start monitoring", type="primary", key="start_monitoring",
                     disabled=not source_ready or not model_path or bool(validation_error),
