@@ -1,7 +1,7 @@
 from dataclasses import dataclass, replace
 from math import hypot, isfinite
 
-from .geometry import Zone
+from .geometry import MAX_ZONES, Zone
 from .records import Event, Frame, Point, Track
 
 
@@ -189,4 +189,26 @@ class IntrusionEngine:
                     velocity = (0.0, 0.0)
             self.membership[track.track_id] = TrackState(previous.side, previous.definite_time,
                                                        now, point, size, velocity, recovery)
+        return events
+
+
+class MultiZoneIntrusionEngine:
+    """Run independent entry-state machines for each configured zone."""
+
+    def __init__(self, session_id: str, zones: tuple[Zone, ...] | list[Zone], margin: float = 0.005,
+                 expiry: float = 1.0, recovery_seconds: float = 3.0,
+                 recovery_speed: float = 0.75, recovery_distance: float = 0.6):
+        if not 1 <= len(zones) <= MAX_ZONES or len({zone.zone_id for zone in zones}) != len(zones):
+            raise ValueError(f"Configure 1 to {MAX_ZONES} zones with unique identifiers")
+        self.engines = tuple(IntrusionEngine(session_id, zone, margin, expiry, recovery_seconds,
+                                             recovery_speed, recovery_distance) for zone in zones)
+
+    def reset(self):
+        for engine in self.engines:
+            engine.reset()
+
+    def update(self, frame: Frame, tracks: list[Track]) -> list[Event]:
+        events = []
+        for engine in self.engines:
+            events.extend(engine.update(frame, tracks))
         return events

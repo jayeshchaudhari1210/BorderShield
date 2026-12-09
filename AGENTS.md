@@ -8,9 +8,11 @@ in place; consult matching code only when useful, without modifying or running i
 
 Develop source code and tests. Reports, research writing, phase documents and
 Basecamp updates are deferred unless the user requests them. Initial scope is
-one local camera or recorded video, person detection, ByteTrack, one polygon zone,
-outside-to-inside entry events, snapshots, SQLite/JSON history and Streamlit.
-No cloud services, microservices, model training, identity recognition or sensors.
+one local camera or recorded video, person detection, ByteTrack, named polygon
+zones, outside-to-inside entry events, snapshots, SQLite/JSON history and Streamlit.
+No cloud services, microservices, identity recognition or sensors. Model
+fine-tuning is an optional documented workflow only when a permitted,
+representative labelled dataset and a frozen evaluation split are available.
 Never claim accuracy, real-time performance or novelty without measured evidence.
 
 Continuation checkpoint: `docs/phase-20-final-project.md` indexes the 8 December
@@ -40,6 +42,7 @@ after changes. Real-model smoke checks must fully decode output and check metada
 they are not accuracy benchmarks. Physical camera checks must be identified as
 unverified when hardware is unavailable.
 
-Never commit credentials, `.basecamp/`, environments, footage, databases, output
-or weights. Accept explicit local weight paths; never download on monitoring start.
+Never commit credentials, `.basecamp/`, environments, footage, databases, weights,
+datasets or training output. Accept explicit local weight paths; never download
+on monitoring start.
 Do not push, publish or add a license on the user's behalf without instruction.

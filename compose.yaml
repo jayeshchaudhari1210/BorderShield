@@ -6,6 +6,10 @@ services:
     # Keep the Linux x86-64 CPU environment consistent across host systems.
     platform: linux/amd64
     init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:8501:8501"
     volumes:

@@ -12,6 +12,8 @@ dist/
 !.env.example
 data/
 output/
+datasets/
+runs/
 models/
 videos/
 *.pt

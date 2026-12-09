@@ -7,7 +7,7 @@ import streamlit as st
 from streamlit.components.v1 import declare_component
 
 from bordershield.controller import ACTIVE, SessionController
-from bordershield.geometry import Zone
+from bordershield.geometry import Zone, save_zones
 from bordershield.records import Settings
 from bordershield.storage import EventRepository
 from bordershield.vision import VideoInput
@@ -46,6 +46,7 @@ def main():
                 source = int(st.number_input("Camera index", min_value=0, value=0, disabled=page_active))
             weights = st.text_input("Local model weights (.pt)", value="models/yolo26n.pt", disabled=page_active)
             data_dir = st.text_input("Local data directory", value="data", disabled=page_active)
+            zone_name = st.text_input("Name for the next zone", value="restricted", disabled=page_active)
             confidence = st.slider("Person confidence", 0.05, 0.95, 0.35, disabled=page_active)
             image_size = st.selectbox("Inference size", [320, 480, 640, 960], index=0, disabled=page_active)
             st.caption("320 is the responsive CPU default. Higher sizes may detect smaller people but process more slowly.")
@@ -65,31 +66,56 @@ def main():
                     st.session_state.preview_image = preview(source)
                     st.session_state.preview_for = signature
                     st.session_state.preview_generation = str(uuid4())
-                    st.session_state.pop("zone", None)
+                    st.session_state.zones = []
+                    st.session_state.zone_generation = 0
                 except Exception as exc:
                     st.error(str(exc))
         with right:
             if st.session_state.get("preview_for") == signature:
                 image = st.session_state.preview_image
                 component = declare_component("bordershield_zone", path=str(Path(__file__).parent / "frontend"))
-                response = component(image=image, vertices=[], locked=page_active,
-                                     key="zone_" + st.session_state.preview_generation, default=None)
+                zones = st.session_state.get("zones", [])
+                generation = st.session_state.get("zone_generation", 0)
+                response = component(image=image, vertices=[],
+                                     zones=[zone.to_dict() for zone in zones], locked=page_active,
+                                     key=f"zone_{st.session_state.preview_generation}_{generation}", default=None)
                 if response is not None and not page_active:
-                    st.session_state.pop("zone", None)
                     if response.get("confirmed"):
                         try:
-                            zone = Zone(tuple(response["vertices"]))
+                            zone = Zone(tuple(response["vertices"]), zone_name.strip())
+                            if any(existing.zone_id == zone.zone_id for existing in zones):
+                                raise ValueError("Choose a zone name that is not already in use")
+                            updated = [*zones, zone]
                             root = Path(data_dir)
                             root.mkdir(parents=True, exist_ok=True)
-                            zone.save(root / "zone.json")
-                            st.session_state.zone = zone
+                            save_zones(updated, root / "zones.json")
+                            st.session_state.zones = updated
+                            st.session_state.zone_generation = generation + 1
+                            st.rerun()
                         except (ValueError, TypeError, KeyError, OSError) as exc:
-                            st.error(f"Invalid zone: {exc}")
-                if st.session_state.get("zone"):
-                    st.success("Restricted zone confirmed")
+                            st.error(f"Could not add zone: {exc}")
+                if zones:
+                    st.success(f"{len(zones)} zone(s) configured")
+                    for zone in zones:
+                        col, remove = st.columns([4, 1])
+                        col.write(f"**{zone.zone_id}** · {len(zone.vertices)} corners")
+                        if remove.button("Remove", key=f"remove_{zone.zone_id}_{generation}",
+                                         disabled=page_active):
+                            updated = [item for item in zones if item.zone_id != zone.zone_id]
+                            try:
+                                if updated:
+                                    save_zones(updated, Path(data_dir) / "zones.json")
+                                else:
+                                    (Path(data_dir) / "zones.json").unlink(missing_ok=True)
+                                st.session_state.zones = updated
+                                st.session_state.zone_generation = generation + 1
+                                st.rerun()
+                            except OSError as exc:
+                                st.error(f"Could not remove zone: {exc}")
+                st.caption("Draw a polygon and confirm it to add a zone. Each zone tracks entries independently.")
             else:
                 st.info("Load the source's first frame, then click its restricted-zone corners.")
-        ready = st.session_state.get("zone") is not None and st.session_state.get("preview_for") == signature
+        ready = bool(st.session_state.get("zones")) and st.session_state.get("preview_for") == signature
         if st.button("Start monitoring", type="primary", disabled=page_active or not ready):
             try:
                 if not Path(weights).is_file():
@@ -98,7 +124,7 @@ def main():
                                     image_size=image_size, fps_override=fps or None,
                                     boundary_margin=margin, track_expiry=expiry, save_video=save_video,
                                     recovery_seconds=recovery, cpu_threads=cpu_threads)
-                controller = SessionController(settings, st.session_state.zone, lease_seconds=60)
+                controller = SessionController(settings, tuple(st.session_state.zones), lease_seconds=60)
                 st.session_state.controller = controller
                 controller.start()
                 st.rerun()
@@ -154,7 +180,15 @@ def main():
                 selected = st.selectbox("Session", ["All sessions"] + [s["session_id"] for s in sessions])
                 session_id = None if selected == "All sessions" else selected
                 events = repository.events(session_id)
-                st.dataframe([{key: row[key] for key in ("event_id", "source_time", "track_id", "zone_id", "explanation")}
+                zone_ids = sorted({event["zone_id"] for event in events})
+                event_types = sorted({event["event_type"] for event in events})
+                filters = st.columns(2)
+                selected_zones = filters[0].multiselect("Zones", zone_ids, default=zone_ids)
+                selected_types = filters[1].multiselect("Alert types", event_types, default=event_types)
+                events = [event for event in events
+                          if event["zone_id"] in selected_zones and event["event_type"] in selected_types]
+                st.dataframe([{key: row[key] for key in ("created_at", "event_type", "event_id",
+                                                          "source_time", "track_id", "zone_id", "explanation")}
                               for row in events], hide_index=True)
                 st.download_button("Export session JSON", repository.export(session_id),
                                    file_name="bordershield-events.json", mime="application/json")

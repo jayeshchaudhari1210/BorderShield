@@ -3,8 +3,8 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from bordershield.assessment import IntrusionEngine
-from bordershield.geometry import Zone
+from bordershield.assessment import IntrusionEngine, MultiZoneIntrusionEngine
+from bordershield.geometry import Zone, save_zones
 from bordershield.records import Frame, Settings, Track
 
 
@@ -33,6 +33,38 @@ def test_concave_polygon_roundtrip(tmp_path):
     path = tmp_path / "zone.json"
     zone.save(path)
     assert Zone.load(path) == zone
+
+
+def test_legacy_and_multiple_zone_configuration_roundtrip(tmp_path):
+    first = Zone(((.1, .1), (.4, .1), (.4, .9), (.1, .9)), "west")
+    second = Zone(((.6, .1), (.9, .1), (.9, .9), (.6, .9)), "east")
+    legacy = tmp_path / "legacy.json"
+    first.save(legacy)
+    assert Zone.load_many(legacy) == (first,)
+    path = tmp_path / "zones.json"
+    save_zones((first, second), path)
+    assert Zone.load_many(path) == (first, second)
+    with pytest.raises(ValueError, match="multiple zones"):
+        Zone.load(path)
+
+
+def test_multiple_zones_track_independent_entry_state():
+    west = Zone(((.1, .1), (.4, .1), (.4, .9), (.1, .9)), "west")
+    east = Zone(((.5, .1), (.9, .1), (.9, .9), (.5, .9)), "east")
+    engine = MultiZoneIntrusionEngine("session", (west, east), recovery_seconds=0)
+    assert not engine.update(frame(0), [person(30)])
+    events = engine.update(frame(.1), [person(60)])
+    assert [event.zone_id for event in events] == ["east"]
+    assert not engine.update(frame(.2), [person(70)])
+
+
+def test_overlapping_zones_emit_zone_specific_alerts():
+    first = Zone(((.3, .1), (.7, .1), (.7, .9), (.3, .9)), "walkway")
+    second = Zone(((.5, .1), (.9, .1), (.9, .9), (.5, .9)), "restricted")
+    engine = MultiZoneIntrusionEngine("session", (first, second), recovery_seconds=0)
+    assert not engine.update(frame(0), [person(20)])
+    events = engine.update(frame(.1), [person(60)])
+    assert {event.zone_id for event in events} == {"walkway", "restricted"}
 
 
 @pytest.mark.parametrize("width,height", [(100, 100), (1000, 500), (500, 1000)])

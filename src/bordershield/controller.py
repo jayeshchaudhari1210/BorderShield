@@ -8,8 +8,8 @@ from time import monotonic
 from uuid import uuid4
 from collections import deque
 
-from .assessment import IntrusionEngine
-from .geometry import Zone
+from .assessment import MultiZoneIntrusionEngine
+from .geometry import MAX_ZONES, Zone
 from .records import Settings, Status
 from .storage import EventRepository, EvidenceManager
 from .vision import AnnotatedVideo, VideoInput, YoloTracker, annotate
@@ -18,9 +18,15 @@ ACTIVE = {"starting", "running", "pausing", "paused", "stopping"}
 
 
 class SessionController:
-    def __init__(self, settings: Settings, zone: Zone, *, source_factory=VideoInput,
+    def __init__(self, settings: Settings, zone: Zone | tuple[Zone, ...] | list[Zone], *, source_factory=VideoInput,
                  tracker_factory=YoloTracker, lease_seconds: float | None = None):
-        self.settings, self.zone = settings, zone
+        zones = (zone,) if isinstance(zone, Zone) else tuple(zone)
+        if not 1 <= len(zones) <= MAX_ZONES or any(not isinstance(item, Zone) for item in zones):
+            raise ValueError(f"Configure between 1 and {MAX_ZONES} valid zones")
+        if len({item.zone_id for item in zones}) != len(zones):
+            raise ValueError("Zone identifiers must be unique")
+        self.settings, self.zones = settings, zones
+        self.zone = zones[0]
         self.source_factory, self.tracker_factory = source_factory, tracker_factory
         self.lease_seconds = lease_seconds
         self.status = Status(str(uuid4()))
@@ -93,16 +99,19 @@ class SessionController:
             process = psutil.Process()
             process.cpu_percent()
             repository = EventRepository(self.settings.data_dir)
+            zone_payload = {"zones": [zone.to_dict() for zone in self.zones]}
+            if len(self.zones) == 1:
+                zone_payload["zone"] = self.zone.to_dict()
             repository.create_session(self.status.session_id,
-                                      {"settings": asdict(self.settings), "zone": self.zone.to_dict()})
+                                      {"settings": asdict(self.settings), **zone_payload})
             registered = True
             output = repository.root / "sessions" / self.status.session_id
             output.mkdir(parents=True, exist_ok=False)
             evidence = EvidenceManager(repository)
-            engine = IntrusionEngine(self.status.session_id, self.zone,
-                                     self.settings.boundary_margin, self.settings.track_expiry,
-                                     self.settings.recovery_seconds, self.settings.recovery_speed,
-                                     self.settings.recovery_distance)
+            engine = MultiZoneIntrusionEngine(self.status.session_id, self.zones,
+                                              self.settings.boundary_margin, self.settings.track_expiry,
+                                              self.settings.recovery_seconds, self.settings.recovery_speed,
+                                              self.settings.recovery_distance)
             with self.lock:
                 self.status.phase = "Opening video source"
             source = self.source_factory(self.settings.source, self.settings.fps_override)
@@ -113,8 +122,10 @@ class SessionController:
                 self.status.phase = "Loading local model"
             tracker = self.tracker_factory(self.settings)
             metadata = {"schema_version": 1, "session_id": self.status.session_id,
-                        "settings": asdict(self.settings), "zone": self.zone.to_dict(),
+                        "settings": asdict(self.settings), "zones": [zone.to_dict() for zone in self.zones],
                         "source_fps": source.fps}
+            if len(self.zones) == 1:
+                metadata["zone"] = self.zone.to_dict()
             weights_path = Path(self.settings.weights)
             if weights_path.is_file():
                 with weights_path.open("rb") as weights_file:
@@ -165,7 +176,7 @@ class SessionController:
                 started = monotonic()
                 tracks = tracker.infer(frame.image)
                 events = engine.update(frame, tracks)
-                rendered = annotate(frame.image, tracks, self.zone, events)
+                rendered = annotate(frame.image, tracks, self.zones, events)
                 for event in events:
                     saved = evidence.persist(event, rendered)
                     with self.lock:

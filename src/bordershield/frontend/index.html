@@ -8,15 +8,24 @@ button:disabled{opacity:.4;cursor:default} #message{margin-left:8px}
 </style></head><body>
 <canvas id="zone" aria-label="Restricted zone polygon editor"></canvas>
 <div class="controls"><button id="undo">Undo</button><button id="clear">Clear</button>
-<button id="confirm">Confirm zone</button><span id="message">Click at least three corners.</span></div>
+<button id="confirm">Add zone</button><span id="message">Click at least three corners.</span></div>
 <script>
 const canvas=document.getElementById('zone'), ctx=canvas.getContext('2d');
 let vertices=[], image=new Image(), imageKey='', disabled=false;
 const parentOrigin=window.location.origin;
 const send=(type,extra={})=>window.parent.postMessage({isStreamlitMessage:true,type,...extra},parentOrigin);
 function resize(){send('streamlit:setFrameHeight',{height:document.body.scrollHeight+5});}
-function draw(){
+function draw(zones=[]){
   ctx.clearRect(0,0,canvas.width,canvas.height);ctx.drawImage(image,0,0,canvas.width,canvas.height);
+  const colors=['#45d6e8','#f39c44','#a877ef','#53d782','#ef6688','#50b7f0'];
+  zones.forEach((zone,index)=>{
+    const points=zone.vertices;
+    if(!Array.isArray(points)||points.length<3)return;
+    ctx.beginPath();points.forEach(([x,y],i)=>i?ctx.lineTo(x*canvas.width,y*canvas.height):ctx.moveTo(x*canvas.width,y*canvas.height));
+    ctx.closePath();ctx.strokeStyle=colors[index%colors.length];ctx.lineWidth=3;ctx.stroke();
+    const [x,y]=points[0];ctx.fillStyle=colors[index%colors.length];ctx.font='bold 15px sans-serif';
+    ctx.fillText(zone.zone_id,x*canvas.width+5,y*canvas.height+18);
+  });
   if(vertices.length){
     ctx.beginPath();vertices.forEach(([x,y],i)=>i?ctx.lineTo(x*canvas.width,y*canvas.height):ctx.moveTo(x*canvas.width,y*canvas.height));
     if(vertices.length>2){ctx.closePath();ctx.fillStyle='rgba(255,190,40,.16)';ctx.fill();}
@@ -37,8 +46,9 @@ window.addEventListener('message',e=>{
   const args=e.data.args;disabled=Boolean(args.locked||e.data.disabled);
   if(typeof args.image!=='string'||!args.image.startsWith('data:image/png;base64,'))return;
   if(!Array.isArray(args.vertices)||args.vertices.length>64||!args.vertices.every(p=>Array.isArray(p)&&p.length===2&&p.every(n=>typeof n==='number'&&Number.isFinite(n)&&n>=0&&n<=1)))return;
-  if(args.image!==imageKey){imageKey=args.image;vertices=args.vertices||[];image.onload=()=>{canvas.width=image.naturalWidth;canvas.height=image.naturalHeight;draw();};image.src=args.image;}
-  else draw();
+  if(!Array.isArray(args.zones)||args.zones.length>16||!args.zones.every(z=>z&&typeof z.zone_id==='string'&&Array.isArray(z.vertices)&&z.vertices.length>=3&&z.vertices.length<=64))return;
+  if(args.image!==imageKey){imageKey=args.image;vertices=args.vertices||[];image.onload=()=>{canvas.width=image.naturalWidth;canvas.height=image.naturalHeight;draw(args.zones);};image.src=args.image;}
+  else draw(args.zones);
 });
 window.addEventListener('resize',resize);
 send('streamlit:componentReady',{apiVersion:1});resize();

@@ -81,7 +81,7 @@ class EventRepository:
             parameters.extend(event_ids)
         if conditions:
             query += " WHERE " + " AND ".join(conditions)
-        query += " ORDER BY created_at DESC, event_id"
+        query += " ORDER BY created_at DESC, source_time DESC, event_id DESC"
         if limit is not None:
             if limit < 1:
                 raise ValueError("Limit must be positive")

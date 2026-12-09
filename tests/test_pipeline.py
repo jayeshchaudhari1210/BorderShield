@@ -59,6 +59,25 @@ def test_full_clip_events_video_metadata(clip, tmp_path, zone):
     assert len(repo.events()) == 2
 
 
+def test_controller_persists_zone_specific_multizone_events(clip, tmp_path):
+    from bordershield.geometry import Zone
+
+    zones = (
+        Zone(((.1, .1), (.4, .1), (.4, .9), (.1, .9)), "west"),
+        Zone(((.5, .1), (.9, .1), (.9, .9), (.5, .9)), "east"),
+    )
+    settings = Settings(str(clip), "fake.pt", str(tmp_path / "data"), save_video=False)
+    controller = SessionController(settings, zones, tracker_factory=FakeTracker)
+    controller.start()
+    status = controller.wait(10)
+    assert status.state == "completed", status.last_error
+    assert status.events == 1
+    repository = EventRepository(settings.data_dir)
+    assert [event["zone_id"] for event in repository.events(status.session_id)] == ["east"]
+    metadata = json.loads((repository.root / "sessions" / status.session_id / "run.json").read_text())
+    assert [item["zone_id"] for item in metadata["zones"]] == ["west", "east"]
+
+
 def test_video_timing_and_eof(clip):
     source = VideoInput(str(clip))
     times = []

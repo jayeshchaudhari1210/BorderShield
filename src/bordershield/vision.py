@@ -110,21 +110,32 @@ class YoloTracker:
         self.reset()
 
 
-def annotate(image, tracks: list[Track], zone, events):
+def annotate(image, tracks: list[Track], zones, events):
     import cv2
     import numpy as np
 
+    if not isinstance(zones, (tuple, list)):
+        zones = (zones,)
     canvas = image.copy()
     height, width = canvas.shape[:2]
-    points = np.array([(round(x * (width - 1)), round(y * (height - 1)))
-                       for x, y in zone.vertices], dtype=np.int32)
-    cv2.polylines(canvas, [points], True, (0, 200, 240), 2)
+    colors = ((0, 200, 240), (240, 150, 40), (160, 90, 240), (60, 220, 100),
+              (240, 80, 120), (80, 180, 240))
+    for index, zone in enumerate(zones):
+        color = colors[index % len(colors)]
+        points = np.array([(round(x * (width - 1)), round(y * (height - 1)))
+                           for x, y in zone.vertices], dtype=np.int32)
+        cv2.polylines(canvas, [points], True, color, 2)
+        x, y = points[0]
+        cv2.putText(canvas, zone.zone_id[:32], (int(x), max(14, int(y) - 5)),
+                    cv2.FONT_HERSHEY_SIMPLEX, min(0.5, max(0.15, width / 500)),
+                    color, 1, cv2.LINE_AA)
     event_ids = {event.track_id for event in events}
     occupied = []
     header_height = 0
     if events:
-        title = ("POSSIBLE ENTRY - TRACK CONTINUITY INFERRED" if any(event.continuity for event in events)
-                 else "PERSON ENTERED RESTRICTED ZONE")
+        event = events[-1]
+        title = (f"POSSIBLE ENTRY: {event.zone_id} - INFERRED" if event.continuity
+                 else f"ENTRY ALERT: {event.zone_id}")
         scale = min(0.6, max(0.15, (width - 16) / 650))
         (_, text_height), baseline = cv2.getTextSize(title, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
         header_height = text_height + baseline + 12

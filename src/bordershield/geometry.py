@@ -6,6 +6,7 @@ from pathlib import Path
 from .records import Point
 
 MAX_VERTICES = 64
+MAX_ZONES = 16
 MAX_ZONE_BYTES = 64 * 1024
 
 
@@ -94,11 +95,44 @@ class Zone:
 
     @classmethod
     def load(cls, path: str | Path):
+        zones = cls.load_many(path)
+        if len(zones) != 1:
+            raise ValueError("This configuration contains multiple zones; use load_many")
+        return zones[0]
+
+    @classmethod
+    def load_many(cls, path: str | Path) -> tuple["Zone", ...]:
         with Path(path).open("rb") as handle:
             content = handle.read(MAX_ZONE_BYTES + 1)
         if len(content) > MAX_ZONE_BYTES:
             raise ValueError("Zone JSON must not exceed 64 KiB")
         data = json.loads(content)
-        if not isinstance(data, dict) or "vertices" not in data:
-            raise ValueError("Zone JSON must be an object containing vertices")
-        return cls(data["vertices"], data.get("zone_id", "restricted"))
+        if isinstance(data, dict) and "zones" in data:
+            rows = data["zones"]
+            if not isinstance(rows, list):
+                raise ValueError("The zones value must be an array")
+        elif isinstance(data, dict) and "vertices" in data:
+            rows = [data]
+        else:
+            raise ValueError("Zone JSON must contain vertices or a zones array")
+        if not 1 <= len(rows) <= MAX_ZONES:
+            raise ValueError(f"Configure between 1 and {MAX_ZONES} zones")
+        zones = []
+        for row in rows:
+            if not isinstance(row, dict) or "vertices" not in row:
+                raise ValueError("Each zone must be an object containing vertices")
+            zones.append(cls(row["vertices"], row.get("zone_id", "restricted")))
+        if len({zone.zone_id for zone in zones}) != len(zones):
+            raise ValueError("Zone identifiers must be unique")
+        return tuple(zones)
+
+
+def save_zones(zones: tuple[Zone, ...] | list[Zone], path: str | Path):
+    if not 1 <= len(zones) <= MAX_ZONES:
+        raise ValueError(f"Configure between 1 and {MAX_ZONES} zones")
+    if any(not isinstance(zone, Zone) for zone in zones):
+        raise ValueError("Every configured zone must be a Zone")
+    if len({zone.zone_id for zone in zones}) != len(zones):
+        raise ValueError("Zone identifiers must be unique")
+    Path(path).write_text(json.dumps({"zones": [zone.to_dict() for zone in zones]}, indent=2),
+                          encoding="utf-8")
