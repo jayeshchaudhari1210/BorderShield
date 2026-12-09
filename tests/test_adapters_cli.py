@@ -158,6 +158,8 @@ def test_model_comparison_same_inputs_and_warmup(clip, tmp_path, monkeypatch):
     assert [r["frames"] for r in result["results"]] == [5, 5]
     assert "no accuracy ranking" in result["evaluation"]
     assert all(r["inference_fps"] > 0 for r in result["results"])
+    assert all(r["model_load_seconds"] >= 0 and r["warmup_seconds"] >= 0
+               for r in result["results"])
     assert all(r["class_observations"] == {"person": 5} for r in result["results"])
     assert all(0 < r["frame_latency_ms"]["p50"] <= r["frame_latency_ms"]["p95"]
                <= r["frame_latency_ms"]["max"] for r in result["results"])

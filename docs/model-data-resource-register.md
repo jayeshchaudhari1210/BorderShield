@@ -113,6 +113,39 @@ over 60 frames, not unique people or labeled true positives.
 
 Different observation counts are not evidence of better recall: the clips are
 unlabeled, the counts include tracking behavior, and no match-to-ground-truth
-was computed. No accuracy or model-superiority claim follows. Per-model repeats,
-the 320/640/960 input-size sweep, and a full-app processing smoke remain separate
-validation work.
+was computed. No accuracy or model-superiority claim follows.
+
+## One-pass YOLO26n resolution sweep
+
+The same 60-frame CPU comparison was run at 320, 640 and 960 input pixels on
+wide-plaza and MOT20. Settings were confidence 0.35, 3 warm-up inferences and 2
+CPU threads. These are single-run observations, not an accuracy evaluation.
+
+| Clip | Input size | Decode + infer/track FPS | p95 inference (ms) | Peak RSS (MiB) | Person observations |
+|---|---:|---:|---:|---:|---:|
+| Wide plaza | 320 | 3.95 | 539.3 | 510 | 473 |
+| Wide plaza | 640 | 9.64 | 116.4 | 527 | 738 |
+| Wide plaza | 960 | 1.49 | 848.7 | 562 | 856 |
+| MOT20 street | 320 | 12.21 | 101.5 | 480 | 40 |
+| MOT20 street | 640 | 12.76 | 86.0 | 493 | 482 |
+| MOT20 street | 960 | 2.70 | 457.7 | 500 | 1,022 |
+
+Input size changed both processing time and tracked-observation counts. The
+counts cannot determine which size detects more real people, and the wide-plaza
+320 result was slower than its 640 run in this single pass. Do not infer recall
+or select a deployment size from these unlabeled clips. The original reports
+recorded warmed processing and peak RSS but not model-load or warm-up durations;
+the `compare` command now records those timings for subsequent runs.
+
+A second, rotated-order model pass was attempted but stopped after host CPU
+contention made its first three wide-plaza results markedly slower than the
+initial pass. Those partial results are excluded; the model comparison remains
+one pass per model/clip and is not a repeatable ranking.
+
+## Full-pipeline smoke check
+
+The CLI processed 2 frames from the local wide-plaza clip with YOLO26n on CPU
+and completed without an error. It reported 5.48 processing FPS and 20.72
+seconds of startup; the first-run startup also created Ultralytics runtime
+settings, so these figures are only a functional smoke check, not a steady-state
+performance measurement. Video rendering was disabled for this bounded check.

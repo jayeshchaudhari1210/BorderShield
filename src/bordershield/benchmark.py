@@ -36,7 +36,9 @@ def compare_models(video: str, weights: list[str], frames: int = 100, warmup: in
                             device=device, fps_override=fps, cpu_threads=cpu_threads)
         source = tracker = None
         try:
+            model_load_started = perf_counter()
             tracker = YoloTracker(settings)
+            model_load_seconds = perf_counter() - model_load_started
             selected_device = getattr(tracker, "selected_device", "cpu")
             if selected_device != "cpu":
                 torch.cuda.reset_peak_memory_stats(selected_device)
@@ -44,10 +46,12 @@ def compare_models(video: str, weights: list[str], frames: int = 100, warmup: in
             first = source.read()
             if first is None:
                 raise ValueError("Empty comparison clip")
+            warmup_started = perf_counter()
             for _ in range(warmup):
                 tracker.infer(first.image)
             if selected_device != "cpu":
                 torch.cuda.synchronize(selected_device)
+            warmup_seconds = perf_counter() - warmup_started
             tracker.reset()
             source.close()
             source = VideoInput(video, fps)
@@ -91,6 +95,8 @@ def compare_models(video: str, weights: list[str], frames: int = 100, warmup: in
             cpu_after = process.cpu_times()
             results.append({"weights": str(Path(weight).resolve()), "sha256": checksum(weight),
                             "settings": asdict(settings), "frames": count,
+                            "model_load_seconds": model_load_seconds,
+                            "warmup_seconds": warmup_seconds,
                             "inference_seconds": inference_time,
                             "inference_fps": count / max(inference_time, 1e-9),
                             "elapsed_seconds": elapsed, "pipeline_fps": count / max(elapsed, 1e-9),
