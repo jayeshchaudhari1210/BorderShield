@@ -71,6 +71,25 @@ def test_full_clip_events_video_metadata(clip, tmp_path, zone):
     assert len(repo.events()) == 2
 
 
+def test_multi_zone_session_persists_zone_metadata_and_deduplicated_event(clip, tmp_path, zone):
+    from bordershield.geometry import Zone
+
+    second = Zone(zone.vertices, "gate-2", "Gate 2")
+    settings = Settings(str(clip), "fake.pt", str(tmp_path / "data"))
+    controller = SessionController(settings, (zone, second), tracker_factory=FakeTracker)
+    controller.start()
+    status = controller.wait(10)
+
+    assert status.state == "completed", status.last_error
+    assert status.events == 1
+    repo = EventRepository(settings.data_dir)
+    saved = repo.events(status.session_id)
+    assert len(saved) == 1
+    assert saved[0]["zone_ids"] == [zone.zone_id, second.zone_id]
+    session = repo.sessions()[0]
+    assert len(session["details"]["zones"]) == 2
+
+
 def test_video_timing_and_eof(clip):
     source = VideoInput(str(clip))
     times = []

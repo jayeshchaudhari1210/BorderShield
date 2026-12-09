@@ -51,10 +51,26 @@ class Event:
     event_type: str = "zone_entry"
     explanation: str = "Person entered restricted zone (outside-to-inside transition)."
     snapshot: str | None = None
-    schema_version: int = 3
+    schema_version: int = 4
     continuity: dict | None = None
     class_name: str = "person"
     severity: str = "LOW"
+    zone_ids: tuple[str, ...] = ()
+    zone_names: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        zone_ids = tuple(self.zone_ids) or (self.zone_id,)
+        zone_names = tuple(self.zone_names) or (self.zone_id,)
+        if (not zone_ids or any(not isinstance(item, str) or not item.strip() for item in zone_ids)
+                or len(set(zone_ids)) != len(zone_ids)):
+            raise ValueError("Event zone IDs must be unique, nonempty strings")
+        if (len(zone_names) != len(zone_ids)
+                or any(not isinstance(item, str) or not item.strip() for item in zone_names)):
+            raise ValueError("Event zone names must match its zone IDs")
+        if self.zone_id != zone_ids[0]:
+            object.__setattr__(self, "zone_id", zone_ids[0])
+        object.__setattr__(self, "zone_ids", zone_ids)
+        object.__setattr__(self, "zone_names", zone_names)
 
     def to_dict(self) -> dict:
         return asdict(self)

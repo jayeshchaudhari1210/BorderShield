@@ -7,6 +7,7 @@ from .records import Point
 
 MAX_VERTICES = 64
 MAX_ZONE_BYTES = 64 * 1024
+MAX_ZONES = 16
 
 
 def box_sample_points(box: tuple[float, float, float, float],
@@ -50,6 +51,7 @@ def distance(p: Point, a: Point, b: Point) -> float:
 class Zone:
     vertices: tuple[Point, ...]
     zone_id: str = "restricted"
+    name: str = "Restricted zone"
 
     def __post_init__(self):
         if not isinstance(self.vertices, (tuple, list)) or not 3 <= len(self.vertices) <= MAX_VERTICES:
@@ -65,6 +67,8 @@ class Zone:
         object.__setattr__(self, "vertices", points)
         if not isinstance(self.zone_id, str) or not self.zone_id.strip() or len(self.zone_id) > 128:
             raise ValueError("Zone identifier must be a nonempty string of at most 128 characters")
+        if not isinstance(self.name, str) or not self.name.strip() or len(self.name) > 64:
+            raise ValueError("Zone name must contain 1 to 64 characters")
         if len(points) < 3 or len(set(points)) != len(points):
             raise ValueError("Use at least three distinct vertices, without repeats")
         if any(len(p) != 2 or any(not isfinite(v) or not 0 <= v <= 1 for v in p) for p in points):
@@ -101,7 +105,7 @@ class Zone:
         return "inside" if inside else "outside"
 
     def to_dict(self) -> dict:
-        return {"zone_id": self.zone_id, "vertices": self.vertices}
+        return {"zone_id": self.zone_id, "name": self.name, "vertices": self.vertices}
 
     def save(self, path: str | Path):
         Path(path).write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
@@ -115,4 +119,32 @@ class Zone:
         data = json.loads(content)
         if not isinstance(data, dict) or "vertices" not in data:
             raise ValueError("Zone JSON must be an object containing vertices")
-        return cls(data["vertices"], data.get("zone_id", "restricted"))
+        return cls(data["vertices"], data.get("zone_id", "restricted"),
+                   data.get("name", "Restricted zone"))
+
+
+def load_zones(path: str | Path) -> tuple[Zone, ...]:
+    """Load the legacy one-zone object or the new multi-zone JSON envelope."""
+    with Path(path).open("rb") as handle:
+        content = handle.read(MAX_ZONE_BYTES + 1)
+    if len(content) > MAX_ZONE_BYTES:
+        raise ValueError("Zone JSON must not exceed 64 KiB")
+    data = json.loads(content)
+    if isinstance(data, dict) and "vertices" in data:
+        zones = (Zone(data["vertices"], data.get("zone_id", "restricted"),
+                      data.get("name", "Restricted zone")),)
+    elif isinstance(data, dict) and isinstance(data.get("zones"), list):
+        if not 1 <= len(data["zones"]) <= MAX_ZONES:
+            raise ValueError(f"Zone configuration must contain 1 to {MAX_ZONES} zones")
+        zones = tuple(Zone(item["vertices"], item.get("zone_id", f"zone-{i + 1}"),
+                           item.get("name", f"Zone {i + 1}"))
+                      for i, item in enumerate(data["zones"]) if isinstance(item, dict))
+        if len(zones) != len(data["zones"]):
+            raise ValueError("Each zone entry must be an object")
+    else:
+        raise ValueError("Zone JSON must be a zone object or an object containing a zones array")
+    if len({zone.zone_id for zone in zones}) != len(zones):
+        raise ValueError("Zone IDs must be unique")
+    if len({zone.name.casefold() for zone in zones}) != len(zones):
+        raise ValueError("Zone names must be unique")
+    return zones

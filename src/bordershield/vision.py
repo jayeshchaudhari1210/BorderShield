@@ -147,9 +147,18 @@ def annotate(image, tracks: list[Track], zone, events):
 
     canvas = image.copy()
     height, width = canvas.shape[:2]
-    points = np.array([(round(x * (width - 1)), round(y * (height - 1)))
-                       for x, y in zone.vertices], dtype=np.int32)
-    cv2.polylines(canvas, [points], True, (0, 200, 240), 2)
+    zones = [zone] if hasattr(zone, "vertices") else list(zone)
+    zone_colors = [(0, 200, 240), (210, 100, 255), (70, 220, 130), (255, 150, 50),
+                   (240, 90, 90), (80, 190, 255), (180, 210, 80), (200, 130, 100)]
+    for index, item in enumerate(zones):
+        color = zone_colors[index % len(zone_colors)]
+        points = np.array([(round(x * (width - 1)), round(y * (height - 1)))
+                           for x, y in item.vertices], dtype=np.int32)
+        cv2.polylines(canvas, [points], True, color, 2)
+        first = tuple(points[0])
+        cv2.putText(canvas, item.name, (max(2, first[0]), max(16, first[1] - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX, min(0.6, max(0.3, width / 1000)),
+                    color, 2, cv2.LINE_AA)
     event_ids = {event.track_id for event in events}
     occupied = []
     header_height = 0

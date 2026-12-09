@@ -3,8 +3,8 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from bordershield.assessment import IntrusionEngine
-from bordershield.geometry import Zone, box_sample_points
+from bordershield.assessment import IntrusionEngine, MultiZoneIntrusionEngine
+from bordershield.geometry import Zone, box_sample_points, load_zones
 from bordershield.records import DEFAULT_CLASS_NAMES, Frame, Settings, Track
 
 
@@ -35,6 +35,19 @@ def test_concave_polygon_roundtrip(tmp_path):
     assert Zone.load(path) == zone
 
 
+def test_load_zones_accepts_legacy_and_named_zone_envelopes(tmp_path, zone):
+    legacy = tmp_path / "legacy.json"
+    zone.save(legacy)
+    assert load_zones(legacy) == (zone,)
+
+    multi = tmp_path / "multi.json"
+    second = Zone(zone.vertices, "zone-2", "Gate 2")
+    multi.write_text(__import__("json").dumps({"zones": [
+        zone.to_dict(), second.to_dict(),
+    ]}))
+    assert load_zones(multi) == (zone, second)
+
+
 @pytest.mark.parametrize("width,height", [(100, 100), (1000, 500), (500, 1000)])
 def test_scaled_boundary(zone, width, height):
     assert zone.classify((0.5, 0.6), width, height, .005) == "boundary"
@@ -53,6 +66,29 @@ def test_entry_exit_reentry_and_initial_presence(zone):
     assert not engine.update(frame(.4), [person(70)])
     engine.update(frame(.5), [person(40)])
     assert len(engine.update(frame(.6), [person(60)])) == 1
+
+
+def test_multi_zone_engine_deduplicates_same_frame_overlap(zone):
+    overlapping = Zone(zone.vertices, "yard", "Yard")
+    gate = Zone(zone.vertices, "gate", "Gate")
+    engine = MultiZoneIntrusionEngine("session", (overlapping, gate))
+    assert not engine.update(frame(0), [person(40)])
+    events = engine.update(frame(.1), [person(60)])
+    assert len(events) == 1
+    assert events[0].zone_id == "yard"
+    assert events[0].zone_ids == ("yard", "gate")
+    assert events[0].zone_names == ("Yard", "Gate")
+
+
+def test_multi_zone_engine_keeps_entry_history_independent():
+    left = Zone(((.3, .1), (.5, .1), (.5, .9), (.3, .9)), "left", "Left")
+    right = Zone(((.5, .1), (.7, .1), (.7, .9), (.5, .9)), "right", "Right")
+    engine = MultiZoneIntrusionEngine("session", (left, right))
+    engine.update(frame(0), [person(20)])
+    first = engine.update(frame(.1), [person(40)])
+    assert [event.zone_ids for event in first] == [("left",)]
+    second = engine.update(frame(.2), [person(60)])
+    assert [event.zone_ids for event in second] == [("right",)]
 
 
 def test_five_box_sample_points():

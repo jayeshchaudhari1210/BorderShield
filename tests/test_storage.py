@@ -101,5 +101,5 @@ def test_old_and_new_event_payloads_coexist_without_migration(tmp_path):
     repo.insert(recovered)
     rows = {row["event_id"]: row for row in EventRepository(tmp_path).events()}
     assert rows[old.event_id] == json.loads(json.dumps(original_payload))
-    assert rows[recovered.event_id]["schema_version"] == 3
+    assert rows[recovered.event_id]["schema_version"] == 4
     assert rows[recovered.event_id]["continuity"] == recovered.continuity

@@ -9,7 +9,7 @@ from time import monotonic
 from uuid import uuid4
 from collections import deque
 
-from .assessment import IntrusionEngine
+from .assessment import MultiZoneIntrusionEngine
 from .geometry import Zone
 from .records import Settings, Status
 from .storage import EventRepository, EvidenceManager, configure_app_logging
@@ -19,9 +19,16 @@ ACTIVE = {"starting", "running", "pausing", "paused", "stopping"}
 
 
 class SessionController:
-    def __init__(self, settings: Settings, zone: Zone, *, source_factory=VideoInput,
+    def __init__(self, settings: Settings, zone: Zone | tuple[Zone, ...] | list[Zone], *, source_factory=VideoInput,
                  tracker_factory=YoloTracker, lease_seconds: float | None = None):
-        self.settings, self.zone = settings, zone
+        self.settings = settings
+        self.zones = (zone,) if isinstance(zone, Zone) else tuple(zone)
+        if not 1 <= len(self.zones) <= 16:
+            raise ValueError("A monitoring session must have 1 to 16 restricted zones")
+        if (len({item.zone_id for item in self.zones}) != len(self.zones)
+                or len({item.name.casefold() for item in self.zones}) != len(self.zones)):
+            raise ValueError("Zone IDs and names must be unique")
+        self.zone = self.zones[0]  # Legacy attribute for callers that used one zone.
         self.source_factory, self.tracker_factory = source_factory, tracker_factory
         self.lease_seconds = lease_seconds
         session_name = settings.session_name or (
@@ -102,19 +109,23 @@ class SessionController:
             repository = EventRepository(self.settings.data_dir)
             repository.create_session(self.status.session_id,
                                       {"session_name": self.status.session_name,
-                                       "settings": asdict(self.settings), "zone": self.zone.to_dict()})
+                                       "settings": asdict(self.settings), "zone": self.zone.to_dict(),
+                                       "zones": [item.to_dict() for item in self.zones]})
             registered = True
             output = repository.root / "sessions" / self.status.session_id
             output.mkdir(parents=True, exist_ok=False)
             evidence = EvidenceManager(repository)
-            engine = IntrusionEngine(self.status.session_id, self.zone,
-                                     self.settings.boundary_margin, self.settings.track_expiry,
-                                     self.settings.recovery_seconds, self.settings.recovery_speed,
-                                     self.settings.recovery_distance,
-                                     self.settings.medium_dwell_seconds,
-                                     self.settings.high_dwell_seconds,
-                                     self.settings.repeat_entry_count,
-                                     self.settings.repeat_window_seconds)
+            engine = MultiZoneIntrusionEngine(
+                self.status.session_id, self.zones,
+                margin=self.settings.boundary_margin, expiry=self.settings.track_expiry,
+                recovery_seconds=self.settings.recovery_seconds,
+                recovery_speed=self.settings.recovery_speed,
+                recovery_distance=self.settings.recovery_distance,
+                medium_dwell_seconds=self.settings.medium_dwell_seconds,
+                high_dwell_seconds=self.settings.high_dwell_seconds,
+                repeat_entry_count=self.settings.repeat_entry_count,
+                repeat_window_seconds=self.settings.repeat_window_seconds,
+            )
             with self.lock:
                 self.status.phase = "Opening video source"
             source = self.source_factory(self.settings.source, self.settings.fps_override)
@@ -131,6 +142,7 @@ class SessionController:
             metadata = {"schema_version": 1, "session_id": self.status.session_id,
                         "session_name": self.status.session_name,
                         "settings": asdict(self.settings), "zone": self.zone.to_dict(),
+                        "zones": [item.to_dict() for item in self.zones],
                         "source_fps": source.fps, "selected_device": selected_device}
             with self.lock:
                 self.status.selected_device = selected_device
@@ -184,7 +196,7 @@ class SessionController:
                 started = monotonic()
                 tracks = tracker.infer(frame.image)
                 events = engine.update(frame, tracks)
-                rendered = annotate(frame.image, tracks, self.zone, events)
+                rendered = annotate(frame.image, tracks, self.zones, events)
                 for event in events:
                     saved = evidence.persist(event, rendered)
                     with self.lock:

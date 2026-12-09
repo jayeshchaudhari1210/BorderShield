@@ -128,6 +128,21 @@ def test_event_scoring_ignores_dwell_alerts(tmp_path):
     assert report["summary"]["false_positives"] == 0
 
 
+def test_event_scoring_counts_one_multi_zone_event_for_each_zone(tmp_path):
+    truth = tmp_path / "multi-truth.csv"
+    truth.write_text("zone_id,entry_time_seconds\ngate,0.5\nyard,0.5\n", encoding="utf-8")
+    events = tmp_path / "multi-events.json"
+    events.write_text(json.dumps({"events": [{
+        "zone_id": "gate", "zone_ids": ["gate", "yard"],
+        "source_time": 0.5, "event_type": "zone_entry",
+    }]}), encoding="utf-8")
+
+    report = evaluate_events(truth, events, duration_seconds=10)
+
+    assert report["alerts"] == 2
+    assert report["summary"]["true_positives"] == 2
+
+
 def test_training_cli_rejects_missing_dataset_before_loading_model(tmp_path, capsys):
     with pytest.raises(SystemExit) as exc:
         main(["train", "--data", str(tmp_path / "missing.yaml"), "--weights",

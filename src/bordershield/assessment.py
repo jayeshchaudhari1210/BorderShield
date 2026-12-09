@@ -94,12 +94,13 @@ class IntrusionEngine:
         object_name = track.class_name.replace("_", " ")
         event = Event(self.session_id, frame.source_time, track.track_id,
                       self.zone.zone_id, track.confidence, point, frame.index,
-                      explanation=f"{object_name.capitalize()} entered restricted zone (outside-to-inside transition).",
-                      continuity=recovery, class_name=track.class_name)
+                      explanation=f"{object_name.capitalize()} entered {self.zone.name} (outside-to-inside transition).",
+                      continuity=recovery, class_name=track.class_name,
+                      zone_ids=(self.zone.zone_id,), zone_names=(self.zone.name,))
         if recovery:
             kind = "track ID change" if recovery["method"] == "spatial_handoff" else "observation gap"
             event = replace(event, event_type="possible_zone_entry",
-                            explanation=f"{object_name.capitalize()} entry inferred after {kind}; bounded geometric continuity confirmed by at least two observations.")
+                            explanation=f"{object_name.capitalize()} entry into {self.zone.name} inferred after {kind}; bounded geometric continuity confirmed by at least two observations.")
         return event
 
     @staticmethod
@@ -111,7 +112,8 @@ class IntrusionEngine:
                         event_type: str, severity: str, explanation: str) -> Event:
         return Event(self.session_id, frame.source_time, track.track_id, self.zone.zone_id,
                      track.confidence, point, frame.index, event_type=event_type,
-                     explanation=explanation, class_name=track.class_name, severity=severity)
+                     explanation=explanation, class_name=track.class_name, severity=severity,
+                     zone_ids=(self.zone.zone_id,), zone_names=(self.zone.name,))
 
     def _apply_alert_rules(self, frame: Frame, tracks: list[Track],
                            events: list[Event]) -> list[Event]:
@@ -292,3 +294,43 @@ class IntrusionEngine:
         active = set(self.membership)
         self.membership = {key: value for key, value in self.membership.items() if key in active}
         return self._apply_alert_rules(frame, tracks, events)
+
+
+class MultiZoneIntrusionEngine:
+    """Run independent assessment state per zone and combine same-frame alerts."""
+
+    def __init__(self, session_id: str, zones: tuple[Zone, ...] | list[Zone], **settings):
+        if not 1 <= len(zones) <= 16:
+            raise ValueError("A monitoring session must have 1 to 16 zones")
+        ids = [zone.zone_id for zone in zones]
+        names = [zone.name.casefold() for zone in zones]
+        if len(ids) != len(set(ids)) or len(names) != len(set(names)):
+            raise ValueError("Zone IDs and names must be unique")
+        self.zones = tuple(zones)
+        self.engines = [IntrusionEngine(session_id, zone, **settings) for zone in self.zones]
+
+    def reset(self):
+        for engine in self.engines:
+            engine.reset()
+
+    def update(self, frame: Frame, tracks: list[Track]) -> list[Event]:
+        grouped: dict[tuple, list[Event]] = {}
+        for engine in self.engines:
+            for event in engine.update(frame, tracks):
+                key = (event.track_id, event.frame_index, event.event_type, event.severity)
+                grouped.setdefault(key, []).append(event)
+
+        combined = []
+        for events in grouped.values():
+            if len(events) == 1:
+                combined.append(events[0])
+                continue
+            first = events[0]
+            zone_ids = tuple(event.zone_id for event in events)
+            zone_names = tuple(event.zone_names[0] for event in events)
+            explanation = "; ".join(
+                f"{event.zone_names[0]}: {event.explanation}" for event in events
+            )
+            combined.append(replace(first, zone_id=zone_ids[0], zone_ids=zone_ids,
+                                    zone_names=zone_names, explanation=explanation))
+        return combined

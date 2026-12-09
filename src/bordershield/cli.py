@@ -3,7 +3,7 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from .geometry import Zone
+from .geometry import Zone, load_zones
 from .records import DEFAULT_CLASS_NAMES, Settings
 
 
@@ -187,7 +187,7 @@ def main(argv=None) -> int:
                             repeat_window_seconds=args.repeat_window_seconds,
                             max_frames=args.max_frames, save_video=not args.no_video,
                             cpu_threads=args.cpu_threads)
-        controller = SessionController(settings, Zone.load(args.zone))
+        controller = SessionController(settings, load_zones(args.zone))
         controller.start()
         try:
             status = controller.wait()

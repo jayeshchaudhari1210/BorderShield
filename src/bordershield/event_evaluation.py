@@ -66,9 +66,14 @@ def evaluate_events(truth_path: str | Path, events_path: str | Path,
 
     alerts: dict[str, list[float]] = {}
     for event in exported["events"]:
-        if (not isinstance(event, dict) or not isinstance(event.get("zone_id"), str)
-                or not event["zone_id"].strip()):
-            raise ValueError("Each event needs a zone_id")
+        if not isinstance(event, dict):
+            raise ValueError("Each event must be an object")
+        event_zones = event.get("zone_ids") or [event.get("zone_id")]
+        if (not isinstance(event_zones, list) or not event_zones
+                or any(not isinstance(zone_id, str) or not zone_id.strip()
+                       for zone_id in event_zones)
+                or len(set(event_zones)) != len(event_zones)):
+            raise ValueError("Each event needs one or more unique zone IDs")
         try:
             timestamp = float(event["source_time"])
         except (KeyError, TypeError, ValueError) as exc:
@@ -79,7 +84,8 @@ def evaluate_events(truth_path: str | Path, events_path: str | Path,
         if not isinstance(event_type, str):
             raise ValueError("Event event_type must be a string")
         if event_type in ENTRY_EVENT_TYPES:
-            alerts.setdefault(event["zone_id"], []).append(timestamp)
+            for zone_id in event_zones:
+                alerts.setdefault(zone_id, []).append(timestamp)
 
     zone_ids = sorted(truth.keys() | alerts.keys())
     by_zone = {
