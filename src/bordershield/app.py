@@ -522,6 +522,21 @@ def _new_zone_record(index: int) -> dict:
     return {"zone_id": str(uuid4()), "name": f"Zone {index}", "vertices": [], "confirmed": False}
 
 
+def _confirm_zone_draft(drafts: list[dict], active: dict) -> None:
+    if active["confirmed"]:
+        return
+    active["name"] = active["name"].strip()
+    if not active["name"]:
+        raise ValueError("Give this zone a name before adding it.")
+    if any(item["zone_id"] != active["zone_id"]
+           and item["name"].casefold() == active["name"].casefold() for item in drafts):
+        raise ValueError("Zone names must be unique.")
+    zone = Zone(tuple(tuple(point) for point in active["vertices"]),
+                active["zone_id"], active["name"])
+    active["vertices"] = [list(point) for point in zone.vertices]
+    active["confirmed"] = True
+
+
 def _render_zone_editor(image_data: str, drafts: list[dict], active: dict, generation: str) -> str | None:
     component = declare_component(
         "bordershield_zone", path=str(Path(__file__).parent / "frontend")
@@ -548,24 +563,8 @@ def _render_zone_editor(image_data: str, drafts: list[dict], active: dict, gener
     if active["confirmed"]:
         return None
     active["vertices"] = vertices
-    if not response.get("confirmed"):
-        active["confirmed"] = False
-        return None
-    try:
-        zone = Zone(tuple(tuple(point) for point in vertices), active["zone_id"], active["name"])
-        duplicate_name = any(
-            item["zone_id"] != active["zone_id"]
-            and item["name"].casefold() == active["name"].casefold()
-            for item in drafts
-        )
-        if duplicate_name:
-            raise ValueError("Zone names must be unique")
-        active["vertices"] = [list(point) for point in zone.vertices]
-        active["confirmed"] = True
-        return None
-    except (ValueError, TypeError) as exc:
-        active["confirmed"] = False
-        return str(exc)
+    active["confirmed"] = False
+    return None
 
 
 def main():
@@ -654,6 +653,9 @@ def main():
                     _log_exception(data_dir, "Could not load recorded-video preview", exc)
             video_image = st.session_state.get("video_preview_image")
 
+        selected_source = camera_index if source_mode == "Live camera" else video_path
+        selected_name = f"Camera {camera_index}" if source_mode == "Live camera" else (video_name or "Recorded video")
+
         with st.container(border=True):
             @st.fragment(run_every=0.25)
             def monitor_workspace():
@@ -710,6 +712,42 @@ def main():
                     st.session_state.frozen_live_image = None
                     st.rerun()
 
+                if (status is not None and current is not None
+                        and status.session_id != st.session_state.get("terminal_summary_dismissed")
+                        and current.settings.source == selected_source):
+                    frame = current.snapshot()[1]
+                    title = ("Recording finished" if status.state == "completed" and isinstance(selected_source, str)
+                             else "Monitoring ended")
+                    st.success(f"{title} · {status.frames} frames processed · {status.events} findings")
+                    summary_columns = st.columns(3)
+                    summary_columns[0].metric("Frames processed", status.frames)
+                    summary_columns[1].metric("Findings", status.events)
+                    summary_columns[2].metric("Effective device", status.selected_device)
+                    if status.last_error:
+                        st.error(f"Monitoring error · {status.last_error}")
+                    elif not status.events:
+                        st.info("No zone entry was recorded in this run. Check that the selected zone crosses the object's path.")
+                    if status.latest_event:
+                        event = status.latest_event
+                        zone_labels = ", ".join(event.get("zone_names", [])) or event.get("zone_id", "zone")
+                        message = (
+                            f"Latest finding · {event.get('severity', 'LOW')} · "
+                            f"{event.get('class_name', 'person')} · {zone_labels} · {event.get('explanation', '')}"
+                        )
+                        if event.get("severity") == "HIGH":
+                            st.error(message)
+                        elif event.get("severity") == "MEDIUM":
+                            st.warning(message)
+                        else:
+                            st.info(message)
+                    if frame is not None:
+                        st.image(frame, channels="BGR", width="stretch")
+                    st.caption("The complete recording has finished. Open Findings for the event table and saved snapshots.")
+                    if st.button("Prepare another run", key=f"prepare-next-{status.session_id}"):
+                        st.session_state.terminal_summary_dismissed = status.session_id
+                        st.rerun()
+                    return
+
                 editing = bool(st.session_state.get("zone_editing"))
                 preview_frame_data = None
                 live_state = None
@@ -750,79 +788,56 @@ def main():
                     preview_frame_data = video_image
                 elif source_mode == "Recorded video" and video_preview_error:
                     st.error(video_preview_error)
-                else:
+                elif not status:
                     st.info("Choose a source to see its preview here.")
 
                 zone_image = preview_frame_data if source_mode == "Recorded video" or editing else None
-                if zone_image:
-                    drafts = st.session_state.zone_drafts
-                    zone_ids = [item["zone_id"] for item in drafts]
-                    active_id = st.session_state.get("active_zone_id")
-                    if active_id not in zone_ids and drafts:
-                        active_id = zone_ids[0]
-                        st.session_state.active_zone_id = active_id
-                    active = next((item for item in drafts if item["zone_id"] == active_id), None)
-                    if active is not None:
-                        zone_controls = st.columns([1.5, 1.5, 1, 1])
-                        picker_key = "active-zone-picker-" + "-".join(zone_ids)
-                        selected_zone_id = zone_controls[0].selectbox(
-                            "Restricted zone", zone_ids, index=zone_ids.index(active_id),
-                            format_func=lambda value: next(
-                                f"{item['name']} · {'saved' if item['confirmed'] else 'draft'}"
-                                for item in drafts if item["zone_id"] == value
-                            ),
-                            key=picker_key,
-                        )
-                        if selected_zone_id != active_id:
-                            st.session_state.active_zone_id = selected_zone_id
-                            active = next(item for item in drafts if item["zone_id"] == selected_zone_id)
-                        active["name"] = zone_controls[1].text_input(
-                            "Zone name", value=active["name"], key=f"zone-name-{active['zone_id']}", max_chars=64,
-                        ).strip()
-                        if active["confirmed"] and zone_controls[2].button(
-                            "Add another zone", disabled=len(drafts) >= MAX_ZONES, key="add_another_zone",
-                        ):
-                            new_zone = _new_zone_record(len(drafts) + 1)
-                            drafts.append(new_zone)
-                            st.session_state.active_zone_id = new_zone["zone_id"]
-                            st.rerun()
-                        remove_label = "Delete zone" if active["confirmed"] else "Discard draft"
-                        if zone_controls[3].button(
-                            remove_label, disabled=len(drafts) <= 1,
-                            key=f"remove_zone-{active['zone_id']}",
-                        ):
-                            drafts.remove(active)
-                            st.session_state.active_zone_id = drafts[0]["zone_id"]
-                            st.rerun()
-                        if not active["name"]:
-                            st.error("Give this zone a name before saving it.")
-                        else:
-                            error = _render_zone_editor(
-                                zone_image, drafts, active,
-                                st.session_state.get("preview_generation", "preview"),
-                            )
-                            if error:
-                                st.error(f"Zone not saved · {error}")
-                            elif active["confirmed"]:
-                                st.success(f"{active['name']} saved · add another zone or start monitoring")
-                            elif len(active["vertices"]) < 3:
-                                st.caption("Select at least three points on the image, then choose Add zone.")
-                        saved_count = sum(item["confirmed"] for item in drafts)
-                        st.caption(f"{saved_count} saved · {MAX_ZONES} zone limit · up to 64 points per zone")
-                    else:
-                        st.info("Add a restricted zone to start drawing.")
-
-                if source_mode == "Live camera":
-                    selected_source = camera_index
-                    selected_name = f"Camera {camera_index}"
-                    source_ready = (live_state in {"running", "paused"} and live_frame is not None
-                                    and live_error is None)
-                else:
-                    selected_source = video_path
-                    selected_name = video_name or "Recorded video"
-                    source_ready = bool(video_path and video_image and not video_preview_error)
-
                 drafts = st.session_state.get("zone_drafts", [])
+                zone_ids = [item["zone_id"] for item in drafts]
+                active_id = st.session_state.get("active_zone_id")
+                if active_id not in zone_ids and drafts:
+                    active_id = zone_ids[0]
+                    st.session_state.active_zone_id = active_id
+                active = next((item for item in drafts if item["zone_id"] == active_id), None)
+                editor_error = None
+                if active is not None:
+                    zone_controls = st.columns([1.5, 1.5])
+                    picker_key = "active-zone-picker-" + "-".join(zone_ids)
+                    selected_zone_id = zone_controls[0].selectbox(
+                        "Restricted zone", zone_ids, index=zone_ids.index(active_id),
+                        format_func=lambda value: next(
+                            f"{item['name']} · {'saved' if item['confirmed'] else 'draft'}"
+                            for item in drafts if item["zone_id"] == value
+                        ),
+                        key=picker_key,
+                    )
+                    if selected_zone_id != active_id:
+                        st.session_state.active_zone_id = selected_zone_id
+                        active = next(item for item in drafts if item["zone_id"] == selected_zone_id)
+                    active["name"] = zone_controls[1].text_input(
+                        "Zone name", value=active["name"], key=f"zone-name-{active['zone_id']}", max_chars=64,
+                    ).strip()
+                    if zone_image:
+                        editor_error = _render_zone_editor(
+                            zone_image, drafts, active,
+                            st.session_state.get("preview_generation", "preview"),
+                        )
+                    elif source_mode == "Live camera":
+                        st.caption("Pause the live preview to draw or edit a zone.")
+                    if editor_error:
+                        st.error(f"Zone draft could not be read · {editor_error}")
+                    elif active["confirmed"]:
+                        st.success(f"{active['name']} saved · add another zone or start monitoring")
+                    elif zone_image and len(active["vertices"]) < 3:
+                        st.caption("Select at least three points on the image, then use Add zone below.")
+                elif source_signature:
+                    st.info("Add a restricted zone to start drawing.")
+
+                source_ready = (
+                    live_state in {"running", "paused"} and live_frame is not None and live_error is None
+                    if source_mode == "Live camera"
+                    else bool(video_path and video_image and not video_preview_error)
+                )
                 ready_zones = []
                 validation_error = None
                 try:
@@ -830,9 +845,9 @@ def main():
                     pending_with_points = [item for item in drafts
                                            if not item.get("confirmed") and item.get("vertices")]
                     if pending_with_points:
-                        raise ValueError("Add the in-progress polygon as a zone or discard it before starting.")
+                        raise ValueError("Add or discard the in-progress polygon before starting.")
                     if not saved_drafts:
-                        raise ValueError("Draw at least three points and select Add zone to save a restricted zone.")
+                        raise ValueError("Draw at least three points and add one restricted zone.")
                     ready_zones = [Zone(tuple(tuple(point) for point in item["vertices"]),
                                         item["zone_id"], item["name"]) for item in saved_drafts]
                     if (len({item.name.casefold() for item in ready_zones}) != len(ready_zones)
@@ -841,7 +856,49 @@ def main():
                 except (TypeError, ValueError) as exc:
                     validation_error = str(exc)
 
-                actions = st.columns([1, 2])
+                name_error = None
+                if active is not None and not active["confirmed"]:
+                    if not active["name"]:
+                        name_error = "Give this zone a name."
+                    elif any(item["zone_id"] != active["zone_id"]
+                             and item["name"].casefold() == active["name"].casefold() for item in drafts):
+                        name_error = "Zone names must be unique."
+
+                actions = st.columns([1, 1, 1.25, 2.5])
+                if active is not None and active["confirmed"]:
+                    if actions[0].button(
+                        "Add another zone", disabled=len(drafts) >= MAX_ZONES,
+                        key=f"add_another_zone-{active['zone_id']}",
+                    ):
+                        new_zone = _new_zone_record(len(drafts) + 1)
+                        drafts.append(new_zone)
+                        st.session_state.active_zone_id = new_zone["zone_id"]
+                        st.rerun()
+                elif active is not None:
+                    if actions[0].button(
+                        "Add zone", disabled=len(active["vertices"]) < 3 or bool(name_error),
+                        key=f"add_zone-{active['zone_id']}",
+                    ):
+                        try:
+                            _confirm_zone_draft(drafts, active)
+                            st.rerun()
+                        except (TypeError, ValueError) as exc:
+                            st.error(f"Zone not added · {exc}")
+
+                if active is not None:
+                    remove_label = "Delete zone" if active["confirmed"] else "Discard draft"
+                    if actions[1].button(
+                        remove_label, disabled=len(drafts) <= 1,
+                        key=f"remove_zone-{active['zone_id']}",
+                    ):
+                        drafts.remove(active)
+                        st.session_state.active_zone_id = drafts[0]["zone_id"]
+                        st.rerun()
+
+                start_clicked = actions[2].button(
+                    "Start monitoring", type="primary", key="start_monitoring",
+                    disabled=not source_ready or not model_path or bool(validation_error),
+                )
                 readiness = [
                     "Source ready" if source_ready else "Choose a working source and wait for its preview",
                     "Model selected" if model_path else "Select local model weights",
@@ -849,11 +906,11 @@ def main():
                 ]
                 if validation_error:
                     readiness.append(validation_error)
-                actions[1].caption(" · ".join(readiness))
-                if actions[0].button(
-                    "Start monitoring", type="primary", key="start_monitoring",
-                    disabled=not source_ready or not model_path or bool(validation_error),
-                ):
+                if name_error:
+                    readiness.append(name_error)
+                actions[3].caption(" · ".join(readiness))
+
+                if start_clicked and source_ready and model_path and not validation_error:
                     try:
                         settings = Settings(
                             selected_source, model_path, str(data_dir),
@@ -870,14 +927,15 @@ def main():
                             repeat_window_seconds=preferences["repeat_window_seconds"],
                             session_name=selected_name,
                         )
-                        worker = st.session_state.pop("camera_preview", None)
-                        if worker is not None and not worker.close():
+                        preview_worker = st.session_state.pop("camera_preview", None)
+                        if preview_worker is not None and not preview_worker.close():
                             raise RuntimeError("Camera preview did not release the device; wait and try again.")
                         active_controller = SessionController(settings, tuple(ready_zones), lease_seconds=60)
                         st.session_state.controller = active_controller
                         st.session_state.dashboard_settings["model_weights"] = model_path
                         save_settings(DATA_DIR, st.session_state.dashboard_settings)
                         st.session_state.pop("terminal_refresh_for", None)
+                        st.session_state.pop("terminal_summary_dismissed", None)
                         active_controller.start()
                         st.rerun()
                     except (ValueError, OSError, RuntimeError) as exc:

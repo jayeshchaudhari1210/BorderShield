@@ -8,7 +8,7 @@ button:disabled{opacity:.4;cursor:default} #message{margin-left:8px}
 </style></head><body>
 <canvas id="zone" aria-label="Restricted zone polygon editor"></canvas>
 <div class="controls"><button id="undo">Undo</button><button id="clear">Clear</button>
-<button id="confirm">Save this zone</button><span id="message">Click at least three corners.</span></div>
+<span id="message">Click at least three corners.</span></div>
 <script>
 const canvas=document.getElementById('zone'), ctx=canvas.getContext('2d');
 let vertices=[], image=new Image(), imageKey='', zoneKey='', zoneName='', disabled=false, confirmed=false, otherZones=[];
@@ -30,16 +30,13 @@ function draw(){
   otherZones.forEach(z=>polygon(z.vertices,'#ffcf40',z.name,true,true));
   polygon(vertices,'#ffcf40',zoneName,true,confirmed);
   document.querySelectorAll('button').forEach(b=>b.disabled=disabled);
-  document.getElementById('confirm').disabled=disabled||confirmed||vertices.length<3;
-  document.getElementById('confirm').textContent=confirmed?'Zone added':'Add zone';
-  document.getElementById('message').textContent=confirmed?'Saved zone · add another zone or start monitoring':`${vertices.length} points · select at least three, then Add zone`;
+  document.getElementById('message').textContent=confirmed?'Saved zone · add another zone or start monitoring':`${vertices.length} points · select at least three, then use Add zone below`;
   resize();
 }
 function changed(){document.getElementById('message').textContent=`${vertices.length} corners. Confirm when ready.`;draw();send('streamlit:setComponentValue',{value:{vertices,confirmed:false},dataType:'json'});}
 canvas.addEventListener('click',e=>{if(disabled)return;if(vertices.length>=64){document.getElementById('message').textContent='Maximum 64 corners. Undo or clear to edit.';return;}const r=canvas.getBoundingClientRect();vertices.push([Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))]);changed();});
 document.getElementById('undo').onclick=()=>{vertices.pop();changed();};
 document.getElementById('clear').onclick=()=>{vertices=[];changed();};
-document.getElementById('confirm').onclick=()=>{document.getElementById('message').textContent='Zone submitted for validation.';send('streamlit:setComponentValue',{value:{vertices,confirmed:true},dataType:'json'});};
 window.addEventListener('message',e=>{
   if(e.source!==window.parent||e.origin!==parentOrigin||!e.data||e.data.type!=='streamlit:render'||!e.data.args)return;
   const args=e.data.args;disabled=Boolean(args.locked||e.data.disabled);
