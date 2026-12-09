@@ -21,9 +21,10 @@ def test_setup_initial_state():
     assert app.title[0].value == "BorderShield"
     assert any(widget.label == "Object classes" for widget in app.multiselect)
     assert any(widget.label == "Inference device" for widget in app.selectbox)
-    assert any(widget.label == "Video source" for widget in app.radio)
+    assert any(widget.label == "Input" for widget in app.radio)
     assert any(widget.label == "Model source" for widget in app.radio)
-    start = next(button for button in app.button if button.label == "Start session")
+    assert [tab.label for tab in app.tabs] == ["Monitor", "Findings", "Configuration"]
+    start = next(button for button in app.button if button.label == "Start monitoring")
     assert start.disabled
 
 

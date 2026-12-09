@@ -1,6 +1,9 @@
 """Launch with: python -m streamlit run src/bordershield/app.py"""
 import base64
+import csv
 import hashlib
+import io
+import json
 import logging
 import re
 import sqlite3
@@ -11,8 +14,10 @@ from uuid import uuid4
 import streamlit as st
 from streamlit.components.v1 import declare_component
 
+from bordershield.app_settings import default_settings, load_settings, save_settings
+from bordershield.camera_preview import LiveCameraPreview
 from bordershield.controller import ACTIVE, SessionController
-from bordershield.geometry import Zone
+from bordershield.geometry import MAX_ZONES, Zone
 from bordershield.records import DEFAULT_CLASS_NAMES, Settings
 from bordershield.storage import EventRepository, configure_app_logging
 from bordershield.vision import VideoInput
@@ -95,7 +100,8 @@ def _store_upload(uploaded, kind: str, data_dir: Path = DATA_DIR) -> Path:
     return destination
 
 
-def _select_file(kind: str, data_dir: Path) -> tuple[str | None, str | None]:
+def _select_file(kind: str, data_dir: Path, preferred_path: str = "",
+                 disabled: bool = False) -> tuple[str | None, str | None]:
     files = _library_files(kind, data_dir)
     mode_key = f"{kind}_selection_mode"
     default_mode = "Local library" if files else "Upload"
@@ -105,22 +111,27 @@ def _select_file(kind: str, data_dir: Path) -> tuple[str | None, str | None]:
         index=0 if default_mode == "Local library" else 1,
         horizontal=True,
         key=mode_key,
+        disabled=disabled,
     )
     if mode == "Local library":
         if not files:
             st.info(f"No local {kind} files found. Upload one to continue.")
             return None, None
         options = list(files)
-        preferred_model = next(
-            (index for index, label in enumerate(options)
-             if kind == "model" and Path(label).name == "yolo26n.pt"),
-            0,
-        )
+        preferred_model = 0
+        if kind == "model":
+            preferred_model = next(
+                (index for index, label in enumerate(options)
+                 if preferred_path and str(files[label].resolve()) == str(Path(preferred_path).expanduser().resolve())),
+                next((index for index, label in enumerate(options)
+                      if Path(label).name == "yolo26n.pt"), 0),
+            )
         label = st.selectbox(
             "Choose a video" if kind == "video" else "Choose model weights",
             options,
             index=preferred_model,
             key=f"{kind}_library_selection",
+            disabled=disabled,
         )
         selected = files[label]
         return str(selected), selected.name
@@ -131,6 +142,7 @@ def _select_file(kind: str, data_dir: Path) -> tuple[str | None, str | None]:
         type=[extension[1:] for extension in extensions],
         accept_multiple_files=False,
         key=f"{kind}_upload",
+        disabled=disabled,
         help=f"Maximum size: {MAX_UPLOAD_BYTES // (1024 * 1024)} MB. The uploaded file is copied into ignored app storage.",
     )
     if uploaded is None:
@@ -160,6 +172,28 @@ def _log_exception(data_dir: Path, context: str, exc: Exception) -> None:
         logger.error(context, exc_info=exc_info)
 
 
+def _encode_image(image) -> str:
+    import cv2
+
+    ok, encoded = cv2.imencode(".png", image)
+    if not ok:
+        raise OSError("Could not encode preview frame")
+    return "data:image/png;base64," + base64.b64encode(encoded).decode("ascii")
+
+
+def _event_zone_ids(event: dict) -> list[str]:
+    ids = event.get("zone_ids") or [event.get("zone_id")]
+    return [zone_id for zone_id in ids if isinstance(zone_id, str) and zone_id]
+
+
+def _event_zone_names(event: dict, session_zones: dict[str, str]) -> list[str]:
+    ids = _event_zone_ids(event)
+    stored_names = event.get("zone_names")
+    if isinstance(stored_names, list) and len(stored_names) == len(ids):
+        return [str(name) for name in stored_names]
+    return [session_zones.get(zone_id, zone_id) for zone_id in ids]
+
+
 def _render_history(data_dir: Path, current_session_id: str | None):
     if not (data_dir / "events.sqlite3").is_file():
         st.info("Findings and proof snapshots will appear here as the session runs.")
@@ -172,42 +206,111 @@ def _render_history(data_dir: Path, current_session_id: str | None):
             return
 
         session_by_id = {item["session_id"]: item for item in sessions}
-        labels = {
-            sid: f"{item['session_name']} · {item['created_at']} · {item['state']}"
-            for sid, item in session_by_id.items()
-        }
         options = [item["session_id"] for item in sessions]
         if (current_session_id in options
                 and st.session_state.get("_review_auto_session") != current_session_id):
             st.session_state["review_session"] = current_session_id
             st.session_state["_review_auto_session"] = current_session_id
         default_index = options.index(current_session_id) if current_session_id in options else 0
+        saved_index = st.session_state.get("findings_session_index", default_index)
+        if not isinstance(saved_index, int) or not 0 <= saved_index < len(options):
+            saved_index = default_index
         selected_id = st.selectbox(
             "Review session",
             options,
-            index=default_index,
-            format_func=lambda value: labels[value],
+            index=saved_index,
+            format_func=lambda value: (
+                f"{session_by_id[value]['session_name']} · "
+                f"{session_by_id[value]['created_at']} · {session_by_id[value]['state']}"
+            ),
             key="review_session",
         )
-        events = repository.events(selected_id, limit=100)
+        st.session_state["findings_session_index"] = options.index(selected_id)
+        selected_session = session_by_id[selected_id]
+        session_zones = {
+            item.get("zone_id"): item.get("name", item.get("zone_id"))
+            for item in selected_session["details"].get("zones", [])
+            if isinstance(item, dict) and item.get("zone_id")
+        }
+        if not session_zones and selected_session["details"].get("zone"):
+            old_zone = selected_session["details"]["zone"]
+            session_zones[old_zone.get("zone_id", "restricted")] = old_zone.get("name", "Restricted zone")
+        events = repository.events(selected_id, limit=None)
+        summary = st.columns(4)
+        summary[0].metric("Findings", len(events))
+        summary[1].metric("High", sum(row.get("severity") == "HIGH" for row in events))
+        summary[2].metric("Medium", sum(row.get("severity") == "MEDIUM" for row in events))
+        summary[3].metric("Low", sum(row.get("severity", "LOW") == "LOW" for row in events))
         if not events:
             st.info("No findings recorded for this session.")
         else:
-            event_ids = [item["event_id"] for item in events]
+            filters = st.columns(4)
+            severities = sorted({row.get("severity", "LOW") for row in events})
+            classes = sorted({row.get("class_name", "person") for row in events})
+            zone_names = sorted({name for row in events
+                                 for name in _event_zone_names(row, session_zones)})
+            event_types = sorted({row.get("event_type", "zone_entry") for row in events})
+            selected_severities = filters[0].multiselect("Severity", severities, default=severities)
+            selected_classes = filters[1].multiselect("Class", classes, default=classes)
+            selected_zones = filters[2].multiselect("Zone", zone_names, default=zone_names)
+            selected_types = filters[3].multiselect("Finding type", event_types, default=event_types)
+            source_times = [float(row.get("source_time", 0)) for row in events]
+            time_range = None
+            if min(source_times) < max(source_times):
+                time_range = st.slider(
+                    "Source time range (seconds)", min_value=min(source_times),
+                    max_value=max(source_times), value=(min(source_times), max(source_times)),
+                )
+            query = st.text_input("Search findings", placeholder="Search event details, object, or track ID")
+            filtered = []
+            for row in events:
+                row_zones = _event_zone_names(row, session_zones)
+                text = " ".join(str(value) for value in (
+                    row.get("explanation", ""), row.get("class_name", ""), row.get("event_type", ""),
+                    row.get("track_id", ""), *row_zones,
+                )).casefold()
+                source_time = float(row.get("source_time", 0))
+                if (row.get("severity", "LOW") not in selected_severities
+                        or row.get("class_name", "person") not in selected_classes
+                        or row.get("event_type", "zone_entry") not in selected_types
+                        or not set(row_zones).intersection(selected_zones)
+                        or (time_range and not time_range[0] <= source_time <= time_range[1])
+                        or (query and query.casefold() not in text)):
+                    continue
+                filtered.append(row)
+            st.caption(f"Showing {len(filtered)} of {len(events)} findings")
+            table = [{
+                "Time": row.get("created_at", ""),
+                "Severity": row.get("severity", "LOW"),
+                "Object": row.get("class_name", "person"),
+                "Finding": row.get("event_type", "zone_entry").replace("_", " ").title(),
+                "Zone(s)": ", ".join(_event_zone_names(row, session_zones)),
+                "Track": row.get("track_id", ""),
+                "Confidence": round(float(row.get("confidence", 0)), 2),
+                "Video time (s)": round(float(row.get("source_time", 0)), 2),
+            } for row in filtered]
+            st.dataframe(table, hide_index=True)
+            if not filtered:
+                st.info("No findings match these filters.")
+                return
+
+            event_ids = [item["event_id"] for item in filtered]
             selected_event_id = st.selectbox(
                 "Finding",
                 event_ids,
                 format_func=lambda event_id: next(
-                    f"{row['created_at']} · {row.get('severity', 'LOW')} · "
-                    f"{row.get('class_name', 'person')} · {row.get('event_type', '')}"
-                    for row in events if row["event_id"] == event_id
+                    f"{row.get('severity', 'LOW')} · {row.get('class_name', 'person')} · "
+                    f"{', '.join(_event_zone_names(row, session_zones))} · {row.get('created_at', '')}"
+                    for row in filtered if row["event_id"] == event_id
                 ),
                 key="review_event",
             )
-            event = next(row for row in events if row["event_id"] == selected_event_id)
+            event = next(row for row in filtered if row["event_id"] == selected_event_id)
+            st.markdown("#### Finding details")
             st.caption(
                 f"Source {event.get('source_time', 0):.2f}s · "
-                f"track {event.get('track_id', '—')} · zone {event.get('zone_id', '—')} · "
+                f"track {event.get('track_id', '—')} · "
+                f"zone {', '.join(_event_zone_names(event, session_zones))} · "
                 f"confidence {event.get('confidence', 0):.2f}"
             )
             st.write(event.get("explanation", ""))
@@ -217,11 +320,20 @@ def _render_history(data_dir: Path, current_session_id: str | None):
                     st.image(str(snapshot), width="stretch")
                 else:
                     st.error("The stored proof snapshot is missing")
-            st.download_button(
-                "Export finding",
-                repository.export(event_ids=[selected_event_id]),
-                file_name=f"{selected_event_id}.json",
+            downloads = st.columns(2)
+            downloads[0].download_button(
+                "Export filtered JSON",
+                json.dumps({"schema_version": 1, "events": filtered}, indent=2),
+                file_name="bordershield-findings.json",
                 mime="application/json",
+            )
+            csv_buffer = io.StringIO(newline="")
+            csv_writer = csv.DictWriter(csv_buffer, fieldnames=list(table[0]))
+            csv_writer.writeheader()
+            csv_writer.writerows(table)
+            downloads[1].download_button(
+                "Export filtered CSV", csv_buffer.getvalue(),
+                file_name="bordershield-findings.csv", mime="text/csv",
             )
 
         log_path = repository.evidence_path(f"sessions/{selected_id}/findings.json")
@@ -245,209 +357,473 @@ def _render_history(data_dir: Path, current_session_id: str | None):
         st.error(f"Could not read event history: {exc}")
 
 
-def main():
-    st.set_page_config(page_title="BorderShield", layout="wide")
-    st.title("BorderShield")
-    st.caption("Recorded-video perimeter monitoring · one video per evidence-backed session")
+def _sync_zone_source(source_signature: str | None):
+    if st.session_state.get("zone_source_signature") == source_signature:
+        return
+    preview_worker = st.session_state.pop("camera_preview", None)
+    if preview_worker is not None:
+        preview_worker.close()
+    st.session_state.zone_source_signature = source_signature
+    st.session_state.zone_drafts = []
+    st.session_state.active_zone_id = None
+    st.session_state.zone_editing = False
+    st.session_state.frozen_live_image = None
+    st.session_state.video_preview_signature = None
+    st.session_state.video_preview_image = None
+    st.session_state.preview_generation = str(uuid4())
 
-    data_dir = DATA_DIR
+
+def _new_zone_record(index: int) -> dict:
+    return {"zone_id": str(uuid4()), "name": f"Zone {index}", "vertices": [], "confirmed": False}
+
+
+def _render_zone_editor(image_data: str, drafts: list[dict], active: dict, generation: str) -> str | None:
+    component = declare_component(
+        "bordershield_zone", path=str(Path(__file__).parent / "frontend")
+    )
+    response = component(
+        image=image_data,
+        zone_id=active["zone_id"],
+        vertices=active["vertices"],
+        other_zones=[
+            {"zone_id": item["zone_id"], "name": item["name"], "vertices": item["vertices"]}
+            for item in drafts if item["zone_id"] != active["zone_id"] and item["confirmed"]
+        ],
+        locked=False,
+        key=f"zone-editor-{generation}-{active['zone_id']}",
+        default=None,
+    )
+    if not isinstance(response, dict):
+        return None
+    vertices = response.get("vertices")
+    if not isinstance(vertices, list):
+        return "Zone editor returned invalid points. Clear the polygon and try again."
+    active["vertices"] = vertices
+    if not response.get("confirmed"):
+        active["confirmed"] = False
+        return None
+    try:
+        zone = Zone(tuple(tuple(point) for point in vertices), active["zone_id"], active["name"])
+        duplicate_name = any(
+            item["zone_id"] != active["zone_id"]
+            and item["name"].casefold() == active["name"].casefold()
+            for item in drafts
+        )
+        if duplicate_name:
+            raise ValueError("Zone names must be unique")
+        active["vertices"] = [list(point) for point in zone.vertices]
+        active["confirmed"] = True
+        return None
+    except (ValueError, TypeError) as exc:
+        active["confirmed"] = False
+        return str(exc)
+
+
+def main():
+    st.set_page_config(page_title="BorderShield", layout="wide", initial_sidebar_state="collapsed")
+    st.markdown("""<style>
+      .block-container{padding-top:1.25rem;padding-bottom:2rem;max-width:1500px}
+      [data-testid="stMetric"]{background:#101b29;border:1px solid #26384d;padding:14px 16px;border-radius:12px}
+      [data-testid="stMetricLabel"]{color:#9fb0c4}
+      div[data-testid="stAlert"]{border-radius:10px}
+      button[kind="primary"]{background:#176b64;border-color:#176b64}
+      div[data-baseweb="tab-list"]{gap:12px}
+      div[data-baseweb="tab"]{height:48px;padding:0 20px}
+    </style>""", unsafe_allow_html=True)
+    st.title("BorderShield")
+    st.caption("Local perimeter monitoring · live camera or recorded video · evidence-backed findings")
+
+    if "dashboard_settings" not in st.session_state:
+        saved, load_error = load_settings(DATA_DIR)
+        st.session_state.dashboard_settings = saved
+        st.session_state.settings_load_error = load_error
+    preferences = st.session_state.dashboard_settings
+    data_dir = Path(preferences.get("data_dir", str(DATA_DIR))).expanduser()
     controller = st.session_state.get("controller")
     current_status = controller.snapshot()[0] if controller is not None else None
     page_active = current_status is not None and current_status.state in ACTIVE
 
-    with st.sidebar:
-        st.subheader("Settings")
-        with st.expander("Storage", expanded=False):
-            data_dir = Path(st.text_input("Local data directory", value=str(DATA_DIR))).expanduser()
-        model_path, _ = _select_file("model", data_dir)
-        class_names = st.multiselect(
-            "Object classes",
-            DEFAULT_CLASS_NAMES,
-            default=DEFAULT_CLASS_NAMES,
-            key="object_classes",
-        )
-        device = st.selectbox("Inference device", ["auto", "cpu", "cuda"], index=0)
-        confidence = st.slider("Detection confidence", 0.05, 0.95, 0.35)
-        image_size = st.selectbox("Inference size", [320, 480, 640, 960], index=0)
-        cpu_threads = int(st.number_input("CPU inference threads", 1, 32, 2))
-        save_video = st.checkbox("Save annotated video", value=True)
-        with st.expander("Entry rules"):
-            margin = st.number_input(
-                "Boundary margin (fraction of shorter image side)",
-                min_value=0.0, max_value=0.1, value=0.005, format="%.3f",
-            )
-            expiry = st.number_input("Track state expiry (seconds)", min_value=0.1, value=1.0)
-            recovery = st.number_input(
-                "Continuity recovery window (seconds; 0 disables)",
-                min_value=0.0, max_value=10.0, value=3.0,
-            )
-            medium_dwell = st.number_input("MEDIUM after in-zone seconds", min_value=0.1, value=5.0)
-            high_dwell = st.number_input("HIGH after in-zone seconds", min_value=0.2, value=15.0)
-            repeat_count = int(st.number_input("HIGH after repeated entries", min_value=2, value=3, step=1))
-            repeat_window = st.number_input("Repeated-entry window (seconds)", min_value=1.0, value=60.0)
-        st.caption(
-            "Entry uses 3 of 5 bounding-box points inside. Animals stay LOW; "
-            "people and vehicles may escalate."
-        )
+    if st.session_state.get("settings_load_error"):
+        st.warning(st.session_state.settings_load_error)
+    monitor_tab, findings_tab, configuration_tab = st.tabs(["Monitor", "Findings", "Configuration"])
 
-    st.subheader("1 · Select one video")
-    video_path, video_name = _select_file("video", data_dir)
-    if page_active:
-        st.info("The active session keeps its selected video and settings. Changes here apply to the next session.")
-
-    signature = video_path
-    if "preview_for" not in st.session_state:
-        st.session_state.preview_for = None
-    if st.button("Load first frame and set zone", disabled=not video_path):
-        try:
-            st.session_state.preview_image = preview(video_path)
-            st.session_state.preview_for = signature
-            st.session_state.preview_generation = str(uuid4())
-            st.session_state.pop("zone", None)
-        except (OSError, RuntimeError, ValueError) as exc:
-            _log_exception(data_dir, f"Could not load preview for {video_name}", exc)
-            st.error(f"Could not open video: {exc}")
-
-    if st.session_state.get("preview_for") == signature and video_path:
-        component = declare_component(
-            "bordershield_zone", path=str(Path(__file__).parent / "frontend")
+    with monitor_tab:
+        st.header("Monitor")
+        source_columns = st.columns([1, 2, 2])
+        source_mode = source_columns[0].radio(
+            "Input", ["Recorded video", "Live camera"], horizontal=False,
+            key="source_mode", disabled=page_active,
         )
-        response = component(
-            image=st.session_state.preview_image,
-            vertices=[],
-            locked=False,
-            key="zone_" + st.session_state.preview_generation,
-            default=None,
+        camera_index = None
+        video_path = video_name = None
+        if source_mode == "Live camera":
+            camera_index = int(source_columns[1].number_input(
+                "Camera index", min_value=0, value=0, step=1, disabled=page_active,
+            ))
+            source_signature = f"camera:{camera_index}"
+        else:
+            video_path, video_name = _select_file("video", data_dir, disabled=page_active)
+            source_columns[1].markdown("**Selected video**")
+            source_columns[1].write(video_name or "Choose a video to preview")
+            source_signature = f"video:{Path(video_path).expanduser().resolve()}" if video_path else None
+        model_path, model_name = _select_file(
+            "model", data_dir, preferences.get("model_weights", ""), disabled=page_active
         )
-        if response is not None:
-            st.session_state.pop("zone", None)
-            if response.get("confirmed"):
+        source_columns[2].markdown("**Selected model**")
+        source_columns[2].write(model_name or "Choose local weights")
+        if not model_path:
+            source_columns[2].caption("Select a local .pt model before starting.")
+
+        _sync_zone_source(source_signature)
+        if source_signature and not st.session_state.zone_drafts:
+            st.session_state.zone_drafts = [_new_zone_record(1)]
+            st.session_state.active_zone_id = st.session_state.zone_drafts[0]["zone_id"]
+
+        if source_mode == "Live camera" and not page_active:
+            preview_worker = st.session_state.get("camera_preview")
+            if preview_worker is None or preview_worker.camera_index != camera_index:
+                if preview_worker is not None:
+                    preview_worker.close()
+                preview_worker = LiveCameraPreview(camera_index)
+                st.session_state.camera_preview = preview_worker
+        else:
+            preview_worker = st.session_state.get("camera_preview")
+            if preview_worker is not None and page_active:
+                preview_worker.close()
+                st.session_state.pop("camera_preview", None)
+
+        video_image = None
+        video_preview_error = None
+        if source_mode == "Recorded video" and video_path and not page_active:
+            if st.session_state.get("video_preview_signature") != source_signature:
                 try:
-                    zone = Zone(tuple(response["vertices"]))
-                    data_dir.mkdir(parents=True, exist_ok=True)
-                    zone.save(data_dir / "zone.json")
-                    st.session_state.zone = zone
-                except (ValueError, TypeError, KeyError, OSError) as exc:
-                    st.error(f"Invalid zone: {exc}")
-        if st.session_state.get("zone"):
-            st.success("Restricted zone confirmed")
-    elif not video_path:
-        st.info("Choose or upload a video before setting the restricted zone.")
+                    st.session_state.video_preview_image = preview(video_path)
+                    st.session_state.video_preview_signature = source_signature
+                    st.session_state.preview_generation = str(uuid4())
+                except (OSError, RuntimeError, ValueError) as exc:
+                    video_preview_error = f"Could not preview {video_name}: {exc}"
+                    _log_exception(data_dir, "Could not load recorded-video preview", exc)
+            video_image = st.session_state.get("video_preview_image")
 
-    zone_ready = (
-        video_path is not None
-        and st.session_state.get("preview_for") == signature
-        and st.session_state.get("zone") is not None
-    )
-    if st.button(
-        "Start session",
-        type="primary",
-        disabled=page_active or not zone_ready or not model_path,
-    ):
-        try:
-            settings = Settings(
-                video_path,
-                model_path,
-                str(data_dir),
-                confidence=confidence,
-                image_size=image_size,
-                device=device,
-                class_names=tuple(class_names),
-                boundary_margin=margin,
-                track_expiry=expiry,
-                save_video=save_video,
-                recovery_seconds=recovery,
-                cpu_threads=cpu_threads,
-                medium_dwell_seconds=medium_dwell,
-                high_dwell_seconds=high_dwell,
-                repeat_entry_count=repeat_count,
-                repeat_window_seconds=repeat_window,
-                session_name=video_name,
-            )
-            controller = SessionController(settings, st.session_state.zone, lease_seconds=60)
-            st.session_state.controller = controller
-            controller.start()
-        except (ValueError, OSError, RuntimeError) as exc:
-            _log_exception(data_dir, f"Could not start session for {video_name}", exc)
-            st.error(f"Could not start session: {exc}")
-
-    st.divider()
-    left, right = st.columns([1.5, 1], gap="large")
-    with left:
-        st.subheader("2 · Monitor")
-
-        @st.fragment(run_every=0.5)
-        def monitor_panel():
-            current = st.session_state.get("controller")
-            if current is None:
-                if st.session_state.get("preview_for") == signature:
-                    st.image(st.session_state.preview_image, width="stretch")
-                else:
-                    st.info("Load a first frame to preview the selected video.")
-                return
-
-            current.touch()
-            status, frame = current.snapshot()
-            st.markdown(f"**{status.session_name}** · {status.state.capitalize()}")
-            st.caption(f"{status.phase} · effective device: {status.selected_device}")
-            controls = st.columns(3)
-            if controls[0].button("Pause", disabled=status.state != "running"):
-                current.pause()
-            if controls[1].button("Resume", disabled=status.state not in {"paused", "pausing"}):
-                current.resume()
-            if controls[2].button("Stop", disabled=status.state not in ACTIVE):
-                current.stop(timeout=0.1)
-            metrics = st.columns(4)
-            metrics[0].metric("Frames", status.frames)
-            metrics[1].metric("Processing FPS", f"{status.processing_fps:.2f}")
-            metrics[2].metric("Findings", status.events)
-            metrics[3].metric("RAM / CPU cores", f"{status.ram_mb:.0f} MB / {status.cpu_percent / 100:.1f}")
-            if status.frames:
-                st.caption(
-                    f"Latest frame: {status.frame_latency_ms:.0f} ms · "
-                    f"startup: {status.startup_seconds:.1f}s"
-                )
-                if status.source_fps and status.processing_fps < status.source_fps * 0.9:
-                    st.info(
-                        f"Processing below source rate ({status.source_fps:.1f} FPS). "
-                        "Recorded frames are preserved; playback can lag."
+        with st.container(border=True):
+            @st.fragment(run_every=0.25)
+            def monitor_workspace():
+                current = st.session_state.get("controller")
+                status = current.snapshot()[0] if current is not None else None
+                active_run = status is not None and status.state in ACTIVE
+                if active_run:
+                    current.touch()
+                    status, frame = current.snapshot()
+                    status_columns = st.columns([1, 1, 1, 1.4])
+                    status_columns[0].metric("State", status.state.title())
+                    status_columns[1].metric("Processing FPS", f"{status.processing_fps:.1f}")
+                    status_columns[2].metric("Findings", status.events)
+                    status_columns[3].metric("Effective device", status.selected_device)
+                    controls = st.columns(3)
+                    if controls[0].button("Pause", disabled=status.state != "running", key="monitor_pause"):
+                        current.pause()
+                    if controls[1].button(
+                        "Resume", disabled=status.state not in {"paused", "pausing"}, key="monitor_resume",
+                    ):
+                        current.resume()
+                    if controls[2].button("Stop", disabled=status.state not in ACTIVE, key="monitor_stop"):
+                        current.stop(timeout=0.1)
+                    if status.last_error:
+                        st.error(f"Monitoring error · {status.last_error}")
+                    if status.latest_event:
+                        event = status.latest_event
+                        zone_labels = ", ".join(event.get("zone_names", [])) or event.get("zone_id", "zone")
+                        message = (
+                            f"{event.get('severity', 'LOW')} · {event.get('class_name', 'person')} · "
+                            f"{zone_labels} · {event.get('explanation', '')}"
+                        )
+                        if event.get("severity") == "HIGH":
+                            st.error(message)
+                        elif event.get("severity") == "MEDIUM":
+                            st.warning(message)
+                        else:
+                            st.info(message)
+                    if frame is not None:
+                        st.image(frame, channels="BGR", width="stretch")
+                    else:
+                        st.info(f"{status.phase} · waiting for the first annotated frame")
+                    st.caption(
+                        f"{status.frames} frames · {status.frame_latency_ms:.0f} ms latest frame · "
+                        f"{status.ram_mb:.0f} MB RAM · startup {status.startup_seconds:.1f}s"
                     )
-            if status.last_error:
-                st.error(status.last_error)
-            if status.latest_event:
-                st.warning(
-                    f"{status.latest_event.get('severity', 'LOW')} · "
-                    f"{status.latest_event.get('class_name', 'person')} · "
-                    f"{status.latest_event['explanation']}"
+                    return
+
+                if status is not None and st.session_state.get("terminal_refresh_for") != status.session_id:
+                    st.session_state.terminal_refresh_for = status.session_id
+                    st.session_state.zone_drafts = []
+                    st.session_state.active_zone_id = None
+                    st.session_state.zone_editing = False
+                    st.session_state.frozen_live_image = None
+                    st.rerun()
+
+                editing = bool(st.session_state.get("zone_editing"))
+                preview_frame_data = None
+                live_state = None
+                live_frame = None
+                live_error = None
+                worker = st.session_state.get("camera_preview")
+                if source_mode == "Live camera" and worker is not None:
+                    live_state, live_frame, live_error = worker.snapshot()
+                    if editing:
+                        preview_frame_data = st.session_state.get("frozen_live_image")
+                    elif live_frame is not None:
+                        st.image(live_frame, channels="BGR", width="stretch")
+                        st.caption("Live camera preview · model starts after you press Start monitoring")
+                    elif live_state == "connecting":
+                        st.info("Connecting to camera preview…")
+                    if live_error:
+                        st.error(f"Camera preview error · {live_error}")
+                    preview_controls = st.columns(2)
+                    if not editing and preview_controls[0].button(
+                        "Pause preview to draw zones", key="pause_preview_for_zones",
+                        disabled=live_state not in {"running", "paused"},
+                    ):
+                        if worker.pause():
+                            _, frozen_frame, _ = worker.snapshot()
+                            try:
+                                st.session_state.frozen_live_image = _encode_image(frozen_frame)
+                                st.session_state.zone_editing = True
+                            except OSError as exc:
+                                st.error(f"Could not prepare zone editor: {exc}")
+                    elif editing and preview_controls[0].button(
+                        "Resume live preview", key="resume_preview_after_zones",
+                    ):
+                        worker.resume()
+                        st.session_state.zone_editing = False
+                    if editing:
+                        st.caption("Draw over the frozen frame; resume preview to check the camera scene.")
+                elif source_mode == "Recorded video" and video_image:
+                    preview_frame_data = video_image
+                elif source_mode == "Recorded video" and video_preview_error:
+                    st.error(video_preview_error)
+                else:
+                    st.info("Choose a source to see its preview here.")
+
+                zone_image = preview_frame_data if source_mode == "Recorded video" or editing else None
+                if zone_image:
+                    drafts = st.session_state.zone_drafts
+                    zone_ids = [item["zone_id"] for item in drafts]
+                    active_id = st.session_state.get("active_zone_id")
+                    if active_id not in zone_ids and drafts:
+                        active_id = zone_ids[0]
+                        st.session_state.active_zone_id = active_id
+                    active = next((item for item in drafts if item["zone_id"] == active_id), None)
+                    if active is not None:
+                        zone_controls = st.columns([1.5, 1.5, 1, 1])
+                        picker_key = "active-zone-picker-" + "-".join(zone_ids)
+                        selected_zone_id = zone_controls[0].selectbox(
+                            "Restricted zone", zone_ids, index=zone_ids.index(active_id),
+                            format_func=lambda value: next(item["name"] for item in drafts
+                                                           if item["zone_id"] == value),
+                            key=picker_key,
+                        )
+                        if selected_zone_id != active_id:
+                            st.session_state.active_zone_id = selected_zone_id
+                            active = next(item for item in drafts if item["zone_id"] == selected_zone_id)
+                        active["name"] = zone_controls[1].text_input(
+                            "Zone name", value=active["name"], key=f"zone-name-{active['zone_id']}", max_chars=64,
+                        ).strip()
+                        if zone_controls[2].button(
+                            "Add zone", disabled=len(drafts) >= MAX_ZONES, key="add_zone",
+                        ):
+                            new_zone = _new_zone_record(len(drafts) + 1)
+                            drafts.append(new_zone)
+                            st.session_state.active_zone_id = new_zone["zone_id"]
+                            st.rerun()
+                        if zone_controls[3].button(
+                            "Delete zone", disabled=len(drafts) <= 1, key="delete_zone",
+                        ):
+                            drafts.remove(active)
+                            st.session_state.active_zone_id = drafts[0]["zone_id"]
+                            st.rerun()
+                        if not active["name"]:
+                            st.error("Give this zone a name before saving it.")
+                        else:
+                            error = _render_zone_editor(
+                                zone_image, drafts, active,
+                                st.session_state.get("preview_generation", "preview"),
+                            )
+                            if error:
+                                st.error(f"Zone not saved · {error}")
+                            elif active["confirmed"]:
+                                st.success(f"{active['name']} is ready")
+                        st.caption(f"{len(drafts)} of {MAX_ZONES} zones · max 64 corners per zone")
+                    else:
+                        st.info("Add a restricted zone to start drawing.")
+
+                if source_mode == "Live camera":
+                    selected_source = camera_index
+                    selected_name = f"Camera {camera_index}"
+                    source_ready = (live_state in {"running", "paused"} and live_frame is not None
+                                    and live_error is None)
+                else:
+                    selected_source = video_path
+                    selected_name = video_name or "Recorded video"
+                    source_ready = bool(video_path and video_image and not video_preview_error)
+
+                drafts = st.session_state.get("zone_drafts", [])
+                ready_zones = []
+                validation_error = None
+                try:
+                    if not drafts or any(not item.get("confirmed") for item in drafts):
+                        raise ValueError("Draw and save every restricted zone before starting.")
+                    ready_zones = [Zone(tuple(tuple(point) for point in item["vertices"]),
+                                        item["zone_id"], item["name"]) for item in drafts]
+                    if (len({item.name.casefold() for item in ready_zones}) != len(ready_zones)
+                            or len({item.zone_id for item in ready_zones}) != len(ready_zones)):
+                        raise ValueError("Restricted zone IDs and names must be unique.")
+                except (TypeError, ValueError) as exc:
+                    validation_error = str(exc)
+
+                actions = st.columns([1, 2])
+                if not source_ready:
+                    actions[1].caption("Choose a working source and wait for its preview.")
+                elif not model_path:
+                    actions[1].caption("Choose model weights before starting.")
+                elif validation_error:
+                    actions[1].caption(validation_error)
+                if actions[0].button(
+                    "Start monitoring", type="primary", key="start_monitoring",
+                    disabled=not source_ready or not model_path or bool(validation_error),
+                ):
+                    try:
+                        settings = Settings(
+                            selected_source, model_path, str(data_dir),
+                            confidence=preferences["confidence"], image_size=preferences["image_size"],
+                            device=preferences["device"], class_names=tuple(preferences["class_names"]),
+                            boundary_margin=preferences["boundary_margin"],
+                            track_expiry=preferences["track_expiry"],
+                            save_video=preferences["save_video"],
+                            recovery_seconds=preferences["recovery_seconds"],
+                            cpu_threads=preferences["cpu_threads"],
+                            medium_dwell_seconds=preferences["medium_dwell_seconds"],
+                            high_dwell_seconds=preferences["high_dwell_seconds"],
+                            repeat_entry_count=preferences["repeat_entry_count"],
+                            repeat_window_seconds=preferences["repeat_window_seconds"],
+                            session_name=selected_name,
+                        )
+                        worker = st.session_state.pop("camera_preview", None)
+                        if worker is not None and not worker.close():
+                            raise RuntimeError("Camera preview did not release the device; wait and try again.")
+                        active_controller = SessionController(settings, tuple(ready_zones), lease_seconds=60)
+                        st.session_state.controller = active_controller
+                        st.session_state.dashboard_settings["model_weights"] = model_path
+                        save_settings(DATA_DIR, st.session_state.dashboard_settings)
+                        st.session_state.pop("terminal_refresh_for", None)
+                        active_controller.start()
+                        st.rerun()
+                    except (ValueError, OSError, RuntimeError) as exc:
+                        _log_exception(data_dir, f"Could not start session for {selected_name}", exc)
+                        st.error(f"Could not start monitoring · {exc}")
+
+            monitor_workspace()
+
+    current_session_id = controller.status.session_id if controller is not None else None
+    with findings_tab:
+        st.header("Findings")
+        _render_history(data_dir, current_session_id)
+
+    with configuration_tab:
+        st.header("Configuration")
+        st.caption("Saved locally and applied the next time monitoring starts.")
+        if page_active:
+            st.info("Stop the current run before changing configuration.")
+        with st.form("dashboard-configuration"):
+            left, right = st.columns(2)
+            with left:
+                configured_data_dir = st.text_input("Evidence and history folder", preferences["data_dir"])
+                class_names = st.multiselect(
+                    "Object classes", DEFAULT_CLASS_NAMES,
+                    default=preferences["class_names"], key="config_classes",
                 )
-                st.caption(
-                    f"Track {status.latest_event['track_id']} · "
-                    f"source time {status.latest_event['source_time']:.2f}s"
+                device = st.selectbox(
+                    "Inference device", ["auto", "cpu", "cuda"],
+                    index=("auto", "cpu", "cuda").index(
+                        preferences["device"] if preferences["device"] in {"auto", "cpu", "cuda"}
+                        else "cuda" if preferences["device"].startswith("cuda:") else "auto"
+                    ),
+                    key="config_device",
                 )
-            if frame is not None:
-                st.image(frame, channels="BGR", width="stretch")
-            st.caption(
-                f"Session ID {status.session_id}. Closing this page stops unattended "
-                "monitoring after 60 seconds."
-            )
-
-        monitor_panel()
-
-    with right:
-        st.subheader("3 · Findings and proof")
-
-        @st.fragment(run_every=1)
-        def findings_panel():
-            active = st.session_state.get("controller")
-            active_status = active.snapshot()[0] if active is not None else None
-            active_id = (
-                active_status.session_id
-                if active_status is not None and active_status.state in ACTIVE
-                else None
-            )
-            _render_history(data_dir, active_id)
-
-        findings_panel()
+                confidence = st.slider(
+                    "Detection confidence", 0.05, 0.95,
+                    float(preferences["confidence"]), key="config_confidence",
+                )
+                image_size = st.selectbox(
+                    "Inference size", [320, 480, 640, 960],
+                    index=[320, 480, 640, 960].index(preferences["image_size"]),
+                    key="config_image_size",
+                )
+                cpu_threads = int(st.number_input(
+                    "CPU inference threads", min_value=1, max_value=32,
+                    value=int(preferences["cpu_threads"]), key="config_cpu_threads",
+                ))
+                save_video = st.checkbox(
+                    "Save annotated video", value=preferences["save_video"], key="config_save_video",
+                )
+            with right:
+                st.markdown("#### Entry and behavior rules")
+                boundary_margin = st.number_input(
+                    "Boundary uncertainty margin", 0.0, 0.1,
+                    float(preferences["boundary_margin"]), format="%.3f", key="config_boundary_margin",
+                )
+                track_expiry = st.number_input(
+                    "Track memory expiry (seconds)", min_value=0.1,
+                    value=float(preferences["track_expiry"]), key="config_track_expiry",
+                )
+                recovery_seconds = st.number_input(
+                    "Brief-gap recovery window (seconds; 0 disables)", min_value=0.0, max_value=10.0,
+                    value=float(preferences["recovery_seconds"]), key="config_recovery_seconds",
+                )
+                medium_dwell = st.number_input(
+                    "MEDIUM after in-zone seconds", min_value=0.1,
+                    value=float(preferences["medium_dwell_seconds"]), key="config_medium_dwell",
+                )
+                high_dwell = st.number_input(
+                    "HIGH after in-zone seconds", min_value=0.2,
+                    value=float(preferences["high_dwell_seconds"]), key="config_high_dwell",
+                )
+                repeat_count = int(st.number_input(
+                    "HIGH after repeated entries", min_value=2, step=1,
+                    value=int(preferences["repeat_entry_count"]), key="config_repeat_count",
+                ))
+                repeat_window = st.number_input(
+                    "Repeated-entry window (seconds)", min_value=1.0,
+                    value=float(preferences["repeat_window_seconds"]), key="config_repeat_window",
+                )
+            save_clicked = st.form_submit_button("Save configuration", disabled=page_active)
+        if save_clicked:
+            values = {
+                "schema_version": 1,
+                "data_dir": configured_data_dir,
+                "model_weights": model_path or preferences.get("model_weights", ""),
+                "class_names": class_names,
+                "device": device,
+                "confidence": confidence,
+                "image_size": image_size,
+                "cpu_threads": cpu_threads,
+                "save_video": save_video,
+                "boundary_margin": boundary_margin,
+                "track_expiry": track_expiry,
+                "recovery_seconds": recovery_seconds,
+                "medium_dwell_seconds": medium_dwell,
+                "high_dwell_seconds": high_dwell,
+                "repeat_entry_count": repeat_count,
+                "repeat_window_seconds": repeat_window,
+            }
+            try:
+                path = save_settings(DATA_DIR, values)
+                st.session_state.dashboard_settings = values
+                st.session_state["settings_load_error"] = None
+                st.success(f"Configuration saved locally · {path}")
+                st.rerun()
+            except (OSError, ValueError) as exc:
+                _log_exception(DATA_DIR, "Could not save dashboard configuration", exc)
+                st.error(f"Could not save configuration · {exc}")
 
 
 if __name__ == "__main__":
