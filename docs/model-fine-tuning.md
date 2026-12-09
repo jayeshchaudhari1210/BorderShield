@@ -116,6 +116,23 @@ results. The generated JSON contains the dataset summary, checkpoint checksum
 and Ultralytics validation metrics. Use this validation result to decide whether
 fine-tuning is justified; do not use the test split for decisions.
 
+For the locally acquired MOT20 subset, prepare and evaluate the sequence-split
+data outside the repository:
+
+```bash
+.venv/bin/python -m bordershield prepare-mot20 --source-dir /path/to/mot20-source --output-dir /path/outside/repository/mot20-yolo --frame-step 25
+.venv/bin/python -m bordershield evaluate-mot20 --source-dir /path/to/mot20-source --dataset-dir /path/outside/repository/mot20-yolo --weights models/yolo26n.pt --split val --image-size 640 --device cpu --confidence 0.35 --cpu-threads 2 --output /path/outside/repository/mot20-val.json
+```
+
+The converter uses whole-sequence splits (02+05 train, 01 validation, 03
+held-out test) and keeps only marked pedestrian boxes as training positives.
+The evaluation reports precision/recall, AP50, mAP50-95, pixel-height recall,
+confidence sweeps, startup/inference timing and resource use. It filters marked
+MOT20 distractor classes but is not an official TrackEval score. MOT20 is a
+dense pedestrian benchmark, not a BorderShield perimeter-camera validation set.
+Use validation for model/input/confidence decisions; reserve sequence 03 for a
+single final comparison.
+
 ## 4. Fine-tune only if the baseline shows a detector gap
 
 The annotator and training workflow support the six target classes, but the
@@ -154,6 +171,11 @@ Compare precision, recall, mAP50 and mAP50-95, plus per-image false detections a
 misses in the stored results. Keep the baseline result. Do not select settings by
 repeatedly inspecting test results; use validation data for tuning. Detection
 scores do not equal zone-entry alert accuracy.
+
+For the prepared MOT20 data, use `evaluate-mot20 --split test` only after
+freezing the checkpoint and inference settings. The held-out labels are for one
+final comparison, not iterative tuning. Box-height bins are apparent pixel
+scale only; they do not establish physical distance.
 
 For event evaluation, run both weight files on the same held-out clips with
 the same zone and settings, then compare alerts against manually labelled

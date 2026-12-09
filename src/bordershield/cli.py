@@ -61,6 +61,15 @@ def parser():
     for split in ("train", "val", "test"):
         prepare.add_argument(f"--{split}", nargs="+", required=True)
     prepare.add_argument("--output-dir", required=True)
+    mot20_prepare = commands.add_parser(
+        "prepare-mot20", help="Convert locally downloaded MOT20 sequences to a person-only YOLO dataset",
+    )
+    mot20_prepare.add_argument("--source-dir", required=True, help="Directory containing labels/ and videos/")
+    mot20_prepare.add_argument("--output-dir", required=True, help="New dataset directory outside the repository")
+    mot20_prepare.add_argument("--frame-step", type=int, default=5)
+    mot20_prepare.add_argument("--train-sequences", nargs="+", default=["MOT20-02", "MOT20-05"])
+    mot20_prepare.add_argument("--val-sequences", nargs="+", default=["MOT20-01"])
+    mot20_prepare.add_argument("--test-sequences", nargs="+", default=["MOT20-03"])
     evaluate = commands.add_parser("evaluate-models", aliases=["validate"],
                                    help="Evaluate local checkpoints on validation or test data")
     evaluate.add_argument("--data", required=True)
@@ -69,6 +78,18 @@ def parser():
     evaluate.add_argument("--device", default="auto", help="auto, cpu, cuda, or cuda:<index>")
     evaluate.add_argument("--split", choices=("val", "test"), default="test")
     evaluate.add_argument("--output", required=True, help="New evaluation JSON path")
+    mot20_evaluate = commands.add_parser(
+        "evaluate-mot20", help="Measure person detection on labeled MOT20 sequence samples",
+    )
+    mot20_evaluate.add_argument("--source-dir", required=True)
+    mot20_evaluate.add_argument("--dataset-dir", required=True)
+    mot20_evaluate.add_argument("--weights", nargs="+", required=True)
+    mot20_evaluate.add_argument("--split", choices=("val", "test"), default="val")
+    mot20_evaluate.add_argument("--image-size", type=int, default=640)
+    mot20_evaluate.add_argument("--device", default="cpu")
+    mot20_evaluate.add_argument("--confidence", type=float, default=0.35)
+    mot20_evaluate.add_argument("--cpu-threads", type=int, default=2)
+    mot20_evaluate.add_argument("--output", required=True)
     train = commands.add_parser("train-model", aliases=["train"],
                                 help="Fine-tune a target-class detector from a local checkpoint")
     train.add_argument("--data", required=True)
@@ -141,6 +162,24 @@ def main(argv=None) -> int:
             from .dataset_preparation import prepare_dataset
 
             print(json.dumps(prepare_dataset(args.train, args.val, args.test, args.output_dir), indent=2))
+            return 0
+        if args.command == "prepare-mot20":
+            from .mot20 import prepare_mot20_dataset
+
+            report = prepare_mot20_dataset(
+                args.source_dir, args.output_dir, args.frame_step, tuple(args.train_sequences),
+                tuple(args.val_sequences), tuple(args.test_sequences),
+            )
+            print(json.dumps(report, indent=2))
+            return 0
+        if args.command == "evaluate-mot20":
+            from .mot20_evaluation import evaluate_mot20
+
+            report = evaluate_mot20(
+                args.source_dir, args.dataset_dir, args.weights, args.output, args.split,
+                args.image_size, args.device, args.confidence, args.cpu_threads,
+            )
+            print(json.dumps(report, indent=2))
             return 0
         if args.command in {"evaluate-models", "validate"}:
             from .model_workflow import evaluate_models
