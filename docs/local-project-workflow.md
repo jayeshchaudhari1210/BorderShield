@@ -1,9 +1,9 @@
 # Run BorderShield as a local exam project
 
 This is the single-machine workflow for preparing a labelled dataset, training
-and comparing local person-detection models, scoring alerts, and launching the
+and comparing local person-priority models, scoring alerts, and launching the
 exam demo. It does not fetch datasets or model weights. Obtain files yourself,
-check their terms, and keep original videos, labels and checkpoints untracked.
+check their terms, and keep original videos, labels and checkpoints out of Git.
 
 ## Start the guided menu
 
@@ -30,7 +30,7 @@ datasets/bordershield/data.yaml`.
    The build step copies image/label pairs to a new dataset directory and writes
    `data.yaml`. An existing output directory is never overwritten.
 3. **Check the dataset.** Run the menu's dataset checker. Correct missing labels,
-   malformed person boxes, duplicate images across splits and empty directories.
+   malformed target-class boxes, duplicate images across splits and empty directories.
    Then inspect annotation quality yourself; a structural pass cannot assess it.
 4. **Measure baseline.** Evaluate the pretrained `.pt` checkpoint against the
    validation split and keep the JSON report and checkpoint checksum. Use that
@@ -51,18 +51,23 @@ datasets/bordershield/data.yaml`.
 
 ## Use an existing local dataset
 
-If a dataset has already been downloaded and converted to Ultralytics YOLO format,
-you do not need to extract or annotate it again. Create a `data.yaml` with train,
-validation and test **image** directories and a single class named `person` at
-class ID 0. Run **Check dataset**, then **Measure/evaluate** and **Fine-tune**.
-The loader does not convert COCO/CSV/other annotation formats or verify the
-dataset publisher's license; review and convert those datasets separately.
+If a dataset has already been acquired with permission and converted to
+Ultralytics YOLO format, you do not need to extract or annotate it again. Create
+a `data.yaml` with train, validation and test **image** directories. The current
+validator accepts a nonempty prefix of the ordered target classes `person`,
+`car`, `motorcycle`, `bus`, `truck`, `dog`, with class IDs starting at 0.
+Person-only data uses class 0 and produces a person-only fine-tuned model; it does
+not preserve the other pretrained classes. Run **Check dataset**, then
+**Measure/evaluate** and **Fine-tune**. The loader does not convert
+COCO/CSV/other annotation formats or verify the dataset publisher's license;
+review and convert those datasets separately.
 
 ## Keep outputs separate from source
 
-`datasets/`, `runs/`, `models/`, `videos/` and `data/` are ignored by Git. Back
-up important reports separately. Do not add raw footage, private annotations,
-model weights or generated databases to a code commit.
+Keep `datasets/`, `runs/`, `models/`, `videos/` and generated `data/` local.
+Check `git status` before every commit; ignore rules are not a substitute for
+review. Never stage raw footage, private annotations, model weights or generated
+databases with source changes.
 
 ## Known boundaries
 

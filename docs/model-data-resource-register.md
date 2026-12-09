@@ -1,0 +1,73 @@
+# BorderShield model and dataset resource register
+
+This register records sources reviewed for local person-detection evaluation.
+It is a provenance and permission gate, not an endorsement or legal opinion.
+No public dataset or third-party checkpoint was downloaded for this review.
+
+## Project dataset leads
+
+| Lead from the project master | Suitability and current gate |
+|---|---|
+| i-LIDS Sterile Zone | Relevant fixed-camera scenario, but current access and license were not established. Treat as a lead only; confirm current terms before access or use. |
+| FOLDOUT | The cited study says supporting data are not public. Not an obtainable dataset for this run. |
+| UCF-Crime, ShanghaiTech, Avenue, UCSD Ped1/Ped2 | Anomaly/localization data can support anomaly research, but are not a substitute for person boxes or labeled perimeter-entry events. Check each dataset's own terms if considered for another experiment. |
+| Consented local recordings | Best match for the intended camera, distance, zone and alert behavior. Record permission, source checksum, camera/session and scene conditions; label full clips, including empty and occluded cases. None with verified person labels was found locally for this evaluation. |
+
+## Dataset platforms and specific candidates
+
+| Source | Review required before use |
+|---|---|
+| [Roboflow Universe](https://universe.roboflow.com/) | Review the exact project and version: license, original-media rights, class mapping, annotation quality, split leakage, export terms and permission for training/use of derived weights. Roboflow says the project license is shown in “Cite this Project”; if no license is specified, the author reserves all rights. See [license guidance](https://docs.roboflow.com/datasets/universe/universe/find-a-dataset-on-universe) and [versioning](https://docs.roboflow.com/datasets/versions/dataset-versions). |
+| [Hugging Face Datasets](https://huggingface.co/datasets) | Read the exact dataset card, license metadata, source-media terms and files. A card's metadata or a mirror does not grant rights beyond the original source. See [dataset-card guidance](https://huggingface.co/docs/hub/datasets-cards). |
+| [Kaggle Datasets](https://www.kaggle.com/datasets) | Review the uploader's exact license field and upstream provenance. Mirrors may add restrictions or omit source-media rights; do not infer permission from search results. See [Kaggle dataset guidance](https://www.kaggle.com/docs/datasets). |
+| [CrowdHuman](https://www.crowdhuman.org/download.html) | The published terms limit use to non-commercial research/education and say not to distribute the images. Potentially useful for occlusion research, but not approved here; evaluate derivative-model and presentation/distribution implications before any use. |
+| [MOT20](https://motchallenge.net/data/MOT20/) | Published as CC BY-NC-SA 3.0, with possible additional original-source conditions. The locally available excerpt is used only for qualitative speed/detection-count checks; it is not labeled for this application and is not included in this repository. |
+
+Before any acquisition or training, record the exact dataset/version, owner and
+source-media terms, license, permitted purpose, annotations/classes, split
+construction, attribution, checksum, and whether a trained model may be used or
+shared. Ask before downloading or training. Keep source material and derivatives
+outside Git.
+
+## Local checkpoint provenance
+
+| Local checkpoint | SHA-256 | Provenance and disposition |
+|---|---|---|
+| YOLO26n | `9b09cc8bf347f0fc8a5f7657480587f25db09b34bf33b0652110fb03a8ad4fef` | Matches the locally available prototype copy. The prototype asset record points to the official Ultralytics assets release. Check the applicable Ultralytics terms before distributing weights or a derived model. |
+| YOLO26s | `646f8bc3fe0a656803d95c294f7852321748cb29d13466a1af8862e2db384a1b` | Matches the locally available prototype copy and its recorded official assets source. Treat weight terms separately from source-code licensing; do not redistribute in this project. |
+| YOLO26m | `401cea9ab23ad19246ff7744859816bc599f350e93c9dd30367b6f0a0745d0b7` | Matches the locally available prototype copy and its recorded official assets source. Larger size alone does not establish a quality advantage. |
+| YOLO11n | `0ebbc80d4a7680d14987a577cd21342b65ecfd94632bd9a8da63ae6417644ee1` | Present locally and recorded in the historical model-selection phase. Exact acquisition provenance/terms were not independently established in this review; restrict to local evaluation and do not redistribute. |
+
+The GitHub repositories reviewed at pinned revisions in
+[`phase-03-existing-solutions.md`](phase-03-existing-solutions.md) are not
+approved checkpoint sources:
+
+| Repository | Code license observed | Weight/data status | Disposition |
+|---|---|---|---|
+| [AI-Based-Threat-Detection-for-Border](https://github.com/rezwan-codes/AI-Based-Threat-Detection-for-Border) | No recognized repository license | `best.pt` and dataset YAML are present, but provenance and terms are not established. | Do not use its code, weights or dataset. |
+| [Border-Surveillance-System](https://github.com/subhayudas/Border-Surveillance-System) | No recognized repository license | `yolov8n.pt` is present; its source and terms are not established. | Do not use its code or checkpoint. |
+| [AI-Driven-Border-Security-and-Strategic-Management-System](https://github.com/keshav-077/AI-Driven-Border-Security-and-Strategic-Management-System) | MIT | Code licensing does not establish rights for notebook outputs, weights or training data. | Code is not a compatible drop-in; do not use its weights/data. |
+| [KAVACH](https://github.com/ritvik302005/KAVACH) | No recognized repository license | No tracked `.pt` checkpoint was found in the inspected tree. | Do not use its code or assume the README establishes a model artifact. |
+| [BorderGuard-AI](https://github.com/avartan007/BorderGuard-AI) | MIT | A `best.pt` is tracked, but checkpoint/data provenance and terms are separate and unresolved. | Do not use the checkpoint; README model claims were not reproduced. |
+
+README claims and tracked `.pt` files do not establish checkpoint provenance,
+model quality or dataset rights. No code, checkpoint or dataset from those
+repositories was copied or downloaded.
+
+## Local qualitative clips
+
+The following existing clips were used for CPU speed and tracked-observation
+checks only. Their checksums pin the exact local inputs; counts from an
+unlabeled clip are not precision, recall or accuracy.
+
+| Clip | SHA-256 | Source and terms |
+|---|---|---|
+| `wide-plaza.mp4` | `ea7643738a28ebab4ac5adb9e412df2830206c79deb65ed7005c1e91807830a7` | Pexels source, Evgenij Mikhailov; see [Pexels license](https://www.pexels.com/license/). |
+| `meva-cctv-courtyard-active.mp4` | `b398ebded67d0d3d068657c9e5979398cd9585e6e658d2faaddbc03c976976a1` | MEVA KF1 excerpt, CC BY 4.0; retain attribution and note trimming/re-encoding if sharing any derived media. |
+| `mot20-busy-street.mp4` | `cec90e4908b895bfda47456693c4c0fd5a9a5d0b4268c0048383d521b02aff27` | MOT20-06 excerpt, CC BY-NC-SA 3.0, with possible original-source conditions; non-commercial local evaluation only. |
+
+These are not a frozen labeled evaluation set. No ground-truth person boxes
+matching the selected local excerpts were found in the inspected active
+`datasets/` and `data/` paths or the authorized prototype `data/` folder. Keep
+accuracy unmeasured until a human-labeled, clip-separated validation/test set is
+available.

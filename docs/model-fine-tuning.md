@@ -1,9 +1,9 @@
 # BorderShield model fine-tuning and accuracy evaluation
 
 This workflow is for an explicitly approved, locally collected and labelled
-person-detection dataset. No footage, annotations or weights are included in the
-repository. Do not describe a fine-tuned model as more accurate until its frozen
-held-out results support that claim.
+person-priority or multi-class dataset. No footage, annotations or weights are
+included in the repository. Do not describe a fine-tuned model as more accurate
+until its frozen held-out results support that claim.
 
 ## 1. Collect and annotate suitable footage
 
@@ -32,12 +32,13 @@ On a desktop with OpenCV GUI support, start the offline box annotator:
 .venv/bin/python -m bordershield annotate-frames --input-dir datasets/frames/session-01
 ```
 
-In the image window, press `A` and draw a box around one person; repeat for each
-visible person. Press `S` to save those boxes, `E` to explicitly mark a reviewed
-frame as containing no people, `U` to undo the last box, `C` to clear all boxes,
-`N` to leave the frame pending and move on, or `Q` to stop. `S` only saves when a
-box exists; pressing it without a box leaves the frame open. `E` only records a
-negative when no boxes are drawn. YOLO labels
+The annotator supports the ordered classes `person`, `car`, `motorcycle`, `bus`,
+`truck`, and `dog`. Press `1`–`6` to select the class, then `A` and draw one box;
+repeat for each visible object. Press `S` to save boxes, `E` to explicitly mark
+a reviewed frame as empty, `U` to undo the last box, `C` to clear all boxes,
+`N` to leave the frame pending and move on, or `Q` to stop. `S` only saves when
+a box exists; pressing it without a box leaves the frame open. `E` only records
+a negative when no boxes are drawn. YOLO labels
 are saved beside the extracted images under `labels/`, and the manifest tracks
 review status. Continue refining boxes or use a dedicated annotation tool for
 large datasets.
@@ -48,7 +49,11 @@ The output labels use the YOLO detection format:
 class_id x_center y_center width height
 ```
 
-Coordinates are normalized to 0–1 and the single class is `0` (`person`). Include
+Coordinates are normalized to 0–1. Class ID 0 is `person`, followed by the
+classes in the order above. The validator accepts a nonempty prefix of that
+ordered list. For a person-only model use `names: [person]`; for a multi-class
+model include the classes actually annotated in that exact order. A person-only
+fine-tuned model will not retain the other pretrained classes. Include
 negative/empty frames with empty label files. Do not label only successful zone
 crossings: that biases the detector and does not measure false detections.
 Update the manifest after annotation/review and organize completed image/label
@@ -113,10 +118,11 @@ fine-tuning is justified; do not use the test split for decisions.
 
 ## 4. Fine-tune only if the baseline shows a detector gap
 
-The starter annotation and training workflow is person-only. The app also
-supports other classes from pretrained model metadata; select only classes
-present in a fine-tuned checkpoint. It does not need a custom intrusion or
-identity class. A conservative CPU starting run is:
+The annotator and training workflow support the six target classes, but the
+checkpoint can only learn classes represented in its dataset. Select at runtime
+only classes present in a fine-tuned checkpoint; a person-only dataset requires
+`--classes person`. No custom intrusion or identity class is needed. A
+conservative CPU starting run is:
 
 ```bash
 ./scripts/run.sh train-model --data datasets/bordershield/data.yaml --weights models/yolo26n.pt --epochs 20 --image-size 320 --batch 2 --device cpu --output-dir runs/bordershield/person-finetune
