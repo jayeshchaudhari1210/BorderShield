@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 from time import monotonic
 
+from .geometry import box_sample_points
 from .records import Frame, Settings, Track, utc_now
 
 
@@ -56,11 +57,29 @@ class VideoInput:
             self.closed = True
 
 
+def resolve_device(requested: str) -> tuple[str, str]:
+    import torch
+
+    available = torch.cuda.is_available()
+    if requested == "auto":
+        return ("cuda:0", "0") if available else ("cpu", "cpu")
+    if requested == "cpu":
+        return "cpu", "cpu"
+    if not available:
+        raise RuntimeError("CUDA was requested, but the installed PyTorch build has no available CUDA device")
+    index = 0 if requested == "cuda" else int(requested.split(":", 1)[1])
+    if index >= torch.cuda.device_count():
+        raise RuntimeError(f"CUDA device index {index} is not available")
+    return f"cuda:{index}", str(index)
+
+
 class YoloTracker:
     def __init__(self, settings: Settings):
         weights = Path(settings.weights).expanduser().resolve()
         if not weights.is_file() or weights.suffix != ".pt":
             raise FileNotFoundError("Supply an existing local .pt model file; automatic downloads are disabled")
+        self.settings = settings
+        self.selected_device, self.model_device = resolve_device(settings.device)
         os.environ["YOLO_AUTOINSTALL"] = "false"
         os.environ["YOLO_OFFLINE"] = "true"
         runtime = Path(settings.data_dir).resolve() / "runtime"
@@ -68,13 +87,18 @@ class YoloTracker:
         os.environ["YOLO_CONFIG_DIR"] = str(runtime)
         from ultralytics import YOLO
 
-        self.settings = settings
         self.model = YOLO(str(weights))
         self.model.add_callback("on_predict_start", self._configure_cpu)
-        names = self.model.names
-        self.person_ids = [int(key) for key, value in names.items() if value == "person"]
-        if not self.person_ids:
-            raise ValueError("Selected model has no person class")
+        model_names = self.model.names
+        if isinstance(model_names, dict):
+            self.names = {int(key): str(value) for key, value in model_names.items()}
+        else:
+            self.names = {index: str(value) for index, value in enumerate(model_names)}
+        ids_by_name = {name.casefold(): class_id for class_id, name in self.names.items()}
+        missing = [name for name in settings.class_names if name.casefold() not in ids_by_name]
+        if missing:
+            raise ValueError("Selected classes are missing from model weights: " + ", ".join(missing))
+        self.class_ids = [ids_by_name[name.casefold()] for name in settings.class_names]
 
     def _configure_cpu(self, predictor):
         if predictor.device.type == "cpu":
@@ -91,15 +115,18 @@ class YoloTracker:
 
     def infer(self, image) -> list[Track]:
         results = self.model.track(image, persist=True, tracker="bytetrack.yaml",
-                                  classes=self.person_ids, conf=self.settings.confidence,
-                                  imgsz=self.settings.image_size, device=self.settings.device,
+                                  classes=self.class_ids, conf=self.settings.confidence,
+                                  imgsz=self.settings.image_size, device=self.model_device,
                                   verbose=False)
         boxes = results[0].boxes
         if boxes is None or not boxes.is_track or boxes.id is None:
             return []
-        return [Track(int(tid), float(confidence), tuple(map(float, box)))
-                for tid, confidence, box in zip(boxes.id.cpu().tolist(),
-                                               boxes.conf.cpu().tolist(), boxes.xyxy.cpu().tolist())]
+        class_ids = boxes.cls.cpu().tolist()
+        return [Track(int(tid), float(confidence), tuple(map(float, box)),
+                      int(class_id), self.names[int(class_id)])
+                for tid, confidence, box, class_id in zip(boxes.id.cpu().tolist(),
+                                                         boxes.conf.cpu().tolist(),
+                                                         boxes.xyxy.cpu().tolist(), class_ids)]
 
     def reset(self):
         predictor = getattr(self.model, "predictor", None)
@@ -123,19 +150,28 @@ def annotate(image, tracks: list[Track], zone, events):
     occupied = []
     header_height = 0
     if events:
-        title = ("POSSIBLE ENTRY - TRACK CONTINUITY INFERRED" if any(event.continuity for event in events)
-                 else "PERSON ENTERED RESTRICTED ZONE")
-        scale = min(0.6, max(0.15, (width - 16) / 650))
+        rank = {"LOW": 1, "MEDIUM": 2, "HIGH": 3}
+        alert = max(events, key=lambda event: rank.get(event.severity, 0))
+        label = alert.class_name.replace("_", " ").upper()
+        inferred = " · INFERRED" if alert.continuity else ""
+        title = f"{alert.severity} ALERT · {label}{inferred} · {alert.explanation}"
+        scale = min(0.55, max(0.14, (width - 16) / 720))
+        while title and cv2.getTextSize(title, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)[0][0] > width - 12:
+            title = title[:-4] + "..." if len(title) > 4 else title[:-1]
         (_, text_height), baseline = cv2.getTextSize(title, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
-        header_height = text_height + baseline + 12
-        cv2.rectangle(canvas, (0, 0), (width - 1, header_height), (20, 20, 30), -1)
+        header_height = text_height + baseline + (8 if alert.severity == "LOW" else 14)
+        severity_color = {"LOW": (0, 180, 230), "MEDIUM": (0, 155, 255),
+                          "HIGH": (40, 50, 245)}.get(alert.severity, (0, 180, 230))
+        background = (24, 30, 36) if alert.severity == "LOW" else (20, 24, 34)
+        cv2.rectangle(canvas, (0, 0), (width - 1, header_height), background, -1)
+        cv2.rectangle(canvas, (0, header_height - 3), (width - 1, header_height), severity_color, -1)
         cv2.putText(canvas, title, (6, text_height + 5), cv2.FONT_HERSHEY_SIMPLEX,
-                    scale, (100, 130, 255), 1, cv2.LINE_AA)
+                    scale, severity_color, 1, cv2.LINE_AA)
     for track in tracks:
         x1, y1, x2, y2 = map(round, track.box)
         color = (40, 40, 240) if track.track_id in event_ids else (100, 220, 100)
         cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
-        label = f"Person #{track.track_id} {track.confidence:.2f}"
+        label = f"{track.class_name.replace('_', ' ').title()} #{track.track_id} {track.confidence:.2f}"
         scale = min(0.5, max(0.15, width / 400))
         (text_width, text_height), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
         label_width, label_height = text_width + 8, text_height + baseline + 8
@@ -156,6 +192,9 @@ def annotate(image, tracks: list[Track], zone, events):
             cv2.putText(canvas, label, (left + 4, top + text_height + 4),
                         cv2.FONT_HERSHEY_SIMPLEX, scale, color, 1, cv2.LINE_AA)
             break
+        for sample in box_sample_points(track.box, width, height):
+            point = (round(sample[0] * (width - 1)), round(sample[1] * (height - 1)))
+            cv2.circle(canvas, point, max(2, round(width / 480)), (235, 235, 235), -1)
     return canvas
 
 

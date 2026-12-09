@@ -51,6 +51,10 @@ def test_full_clip_events_video_metadata(clip, tmp_path, zone):
     assert metadata["result"]["frames"] == decoded
     assert metadata["dimensions"] == [160, 120]
     assert metadata["output_fps"] == 10
+    assert metadata["selected_device"] == "cpu"
+    assert metadata["settings"]["class_names"] == [
+        "person", "car", "motorcycle", "bus", "truck", "dog",
+    ]
     # A second session starts from scratch, including the fake tracker.
     second = SessionController(settings, zone, tracker_factory=FakeTracker)
     second.start()

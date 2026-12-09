@@ -130,4 +130,4 @@ def test_varied_smooth_crossings_with_id_switch(zone, seed):
         tid = 1 if index < switch else 2
         events.extend(engine.update(frame(index * dt), [person(x, tid)]))
     assert len(events) == 1
-    assert 0 <= events[0].source_time - 26 * dt <= dt + 1e-9
+    assert 0 <= events[0].source_time - 27 * dt <= dt + 1e-9

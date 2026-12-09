@@ -14,6 +14,8 @@ def test_setup_initial_state():
     app = AppTest.from_file(str(APP)).run(timeout=15)
     assert not app.exception
     assert app.title[0].value == "BorderShield"
+    assert any(widget.label == "Object classes" for widget in app.multiselect)
+    assert any(widget.label == "Inference device" for widget in app.selectbox)
     start = next(button for button in app.button if button.label == "Start monitoring")
     assert start.disabled
 

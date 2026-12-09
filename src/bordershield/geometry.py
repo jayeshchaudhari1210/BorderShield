@@ -9,6 +9,20 @@ MAX_VERTICES = 64
 MAX_ZONE_BYTES = 64 * 1024
 
 
+def box_sample_points(box: tuple[float, float, float, float],
+                      width: int, height: int) -> tuple[Point, ...]:
+    if width <= 0 or height <= 0:
+        raise ValueError("Invalid image dimensions")
+    x1, y1, x2, y2 = box
+    return (
+        (x1 / width, y1 / height),
+        (x2 / width, y1 / height),
+        (x1 / width, y2 / height),
+        (x2 / width, y2 / height),
+        ((x1 + x2) / (2 * width), (y1 + y2) / (2 * height)),
+    )
+
+
 def cross(a: Point, b: Point, c: Point) -> float:
     return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 

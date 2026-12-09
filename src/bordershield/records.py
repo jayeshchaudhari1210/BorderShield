@@ -5,6 +5,7 @@ from typing import Any
 from uuid import uuid4
 
 Point = tuple[float, float]
+DEFAULT_CLASS_NAMES = ("person", "car", "motorcycle", "bus", "truck", "dog")
 
 
 def utc_now() -> str:
@@ -24,12 +25,16 @@ class Track:
     track_id: int
     confidence: float
     box: tuple[float, float, float, float]
+    class_id: int = 0
+    class_name: str = "person"
 
     def __post_init__(self):
         x1, y1, x2, y2 = self.box
-        if (self.track_id < 0 or not all(isfinite(x) for x in (*self.box, self.confidence))
+        if (self.track_id < 0 or self.class_id < 0
+                or not isinstance(self.class_name, str) or not self.class_name.strip()
+                or not all(isfinite(x) for x in (*self.box, self.confidence))
                 or x2 <= x1 or y2 <= y1 or not 0 <= self.confidence <= 1):
-            raise ValueError("Invalid tracked person observation")
+            raise ValueError("Invalid tracked object observation")
 
 
 @dataclass(frozen=True)
@@ -46,8 +51,10 @@ class Event:
     event_type: str = "zone_entry"
     explanation: str = "Person entered restricted zone (outside-to-inside transition)."
     snapshot: str | None = None
-    schema_version: int = 2
+    schema_version: int = 3
     continuity: dict | None = None
+    class_name: str = "person"
+    severity: str = "LOW"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -70,10 +77,24 @@ class Settings:
     recovery_speed: float = 0.75
     recovery_distance: float = 0.6
     cpu_threads: int = 2
+    class_names: tuple[str, ...] = DEFAULT_CLASS_NAMES
+    medium_dwell_seconds: float = 5.0
+    high_dwell_seconds: float = 15.0
+    repeat_entry_count: int = 3
+    repeat_window_seconds: float = 60.0
 
     def __post_init__(self):
         if type(self.cpu_threads) is not int or not 1 <= self.cpu_threads <= 32:
             raise ValueError("CPU threads must be an integer from 1 to 32")
+        if (not isinstance(self.class_names, (tuple, list)) or not self.class_names
+                or any(not isinstance(name, str) or not name.strip() for name in self.class_names)
+                or len({name.strip().casefold() for name in self.class_names}) != len(self.class_names)):
+            raise ValueError("Select one or more distinct class names")
+        object.__setattr__(self, "class_names", tuple(name.strip() for name in self.class_names))
+        if (not isinstance(self.device, str) or
+                (self.device not in {"auto", "cpu", "cuda"}
+                 and not (self.device.startswith("cuda:") and self.device[5:].isdigit()))):
+            raise ValueError("Device must be auto, cpu, cuda, or cuda:<index>")
         if not 0 < self.confidence <= 1:
             raise ValueError("Confidence must be in (0, 1]")
         if self.image_size < 32 or self.image_size % 32:
@@ -86,6 +107,14 @@ class Settings:
             raise ValueError("Recovery window must be nonnegative (0 disables recovery)")
         if any(not isfinite(value) or value <= 0 for value in (self.recovery_speed, self.recovery_distance)):
             raise ValueError("Recovery speed and distance must be positive")
+        if (not isfinite(self.medium_dwell_seconds) or self.medium_dwell_seconds <= 0
+                or not isfinite(self.high_dwell_seconds)
+                or self.high_dwell_seconds <= self.medium_dwell_seconds):
+            raise ValueError("High dwell time must be greater than positive medium dwell time")
+        if type(self.repeat_entry_count) is not int or self.repeat_entry_count < 2:
+            raise ValueError("Repeated-entry count must be an integer of at least 2")
+        if not isfinite(self.repeat_window_seconds) or self.repeat_window_seconds <= 0:
+            raise ValueError("Repeated-entry window must be positive")
         if self.fps_override is not None and (
                 not isfinite(self.fps_override) or self.fps_override <= 0):
             raise ValueError("FPS override must be positive")
@@ -111,3 +140,4 @@ class Status:
     startup_seconds: float = 0.0
     frame_latency_ms: float = 0.0
     source_fps: float | None = None
+    selected_device: str = "pending"

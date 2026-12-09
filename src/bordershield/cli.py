@@ -4,7 +4,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .geometry import Zone
-from .records import Settings
+from .records import DEFAULT_CLASS_NAMES, Settings
 
 
 def parser():
@@ -23,19 +23,62 @@ def parser():
     run.add_argument("--confidence", type=float, default=0.35)
     run.add_argument("--image-size", type=int, default=320)
     run.add_argument("--cpu-threads", type=int, default=2)
-    run.add_argument("--device", default="cpu")
+    run.add_argument("--device", default="auto", help="auto, cpu, cuda, or cuda:<index>")
+    run.add_argument("--classes", nargs="+", default=list(DEFAULT_CLASS_NAMES),
+                     help="Model class names to monitor")
     run.add_argument("--fps", type=float)
     run.add_argument("--boundary-margin", type=float, default=0.005)
     run.add_argument("--track-expiry", type=float, default=1.0)
     run.add_argument("--recovery-seconds", type=float, default=3.0, help="Continuity window; 0 disables recovery")
     run.add_argument("--recovery-speed", type=float, default=0.75, help="Recovery motion in image short-sides per second")
     run.add_argument("--recovery-distance", type=float, default=0.6, help="Maximum recovery distance in image short-sides")
+    run.add_argument("--medium-dwell-seconds", type=float, default=5.0)
+    run.add_argument("--high-dwell-seconds", type=float, default=15.0)
+    run.add_argument("--repeat-entry-count", type=int, default=3)
+    run.add_argument("--repeat-window-seconds", type=float, default=60.0)
     run.add_argument("--max-frames", type=int)
     run.add_argument("--no-video", action="store_true")
     export = commands.add_parser("export", help="Export persisted event JSON")
     export.add_argument("--data-dir", default="data")
     export.add_argument("--session")
     export.add_argument("--event", action="append", dest="event_ids")
+    score = commands.add_parser("score-events", help="Score crossing alerts against labelled zone entries")
+    score.add_argument("--truth", required=True, help="CSV with zone_id,entry_time_seconds columns")
+    score.add_argument("--events", required=True, help="JSON file produced by the export command")
+    score.add_argument("--duration-seconds", type=float, required=True)
+    score.add_argument("--window-seconds", type=float, default=0.5)
+    score.add_argument("--output", required=True, help="New JSON report path")
+    dataset = commands.add_parser("check-dataset", help="Validate a local YOLO person dataset")
+    dataset.add_argument("--data", required=True, help="YOLO data.yaml with train, val and test directories")
+    extract = commands.add_parser("extract-frames", help="Extract video frames for manual person annotation")
+    extract.add_argument("--video", required=True)
+    extract.add_argument("--output-dir", required=True, help="New output directory")
+    extract.add_argument("--interval-seconds", type=float, default=1.0)
+    extract.add_argument("--max-frames", type=int)
+    annotate = commands.add_parser("annotate-frames", help="Manually draw person boxes on extracted frames")
+    annotate.add_argument("--input-dir", required=True)
+    prepare = commands.add_parser("prepare-dataset", help="Build a YOLO dataset from annotated sessions")
+    for split in ("train", "val", "test"):
+        prepare.add_argument(f"--{split}", nargs="+", required=True)
+    prepare.add_argument("--output-dir", required=True)
+    evaluate = commands.add_parser("evaluate-models", aliases=["validate"],
+                                   help="Evaluate local checkpoints on validation or test data")
+    evaluate.add_argument("--data", required=True)
+    evaluate.add_argument("--weights", nargs="+", required=True, help="Existing local .pt checkpoints")
+    evaluate.add_argument("--image-size", type=int, default=640)
+    evaluate.add_argument("--device", default="auto", help="auto, cpu, cuda, or cuda:<index>")
+    evaluate.add_argument("--split", choices=("val", "test"), default="test")
+    evaluate.add_argument("--output", required=True, help="New evaluation JSON path")
+    train = commands.add_parser("train-model", aliases=["train"],
+                                help="Fine-tune a person detector from a local checkpoint")
+    train.add_argument("--data", required=True)
+    train.add_argument("--weights", required=True, help="Existing local pretrained .pt checkpoint")
+    train.add_argument("--output-dir", required=True, help="New output directory")
+    train.add_argument("--epochs", type=int, default=20)
+    train.add_argument("--image-size", type=int, default=320)
+    train.add_argument("--batch", type=int, default=2)
+    train.add_argument("--device", default="auto", help="auto, cpu, cuda, or cuda:<index>")
+    commands.add_parser("menu", help="Open the interactive local project workflow menu")
     compare = commands.add_parser("compare", help="Compare local models on identical unlabelled footage")
     compare.add_argument("--video", required=True)
     compare.add_argument("--weights", nargs="+", required=True)
@@ -65,6 +108,58 @@ def main(argv=None) -> int:
 
             print(EventRepository(args.data_dir).export(args.session, args.event_ids))
             return 0
+        if args.command == "score-events":
+            from .event_evaluation import evaluate_events
+
+            output = Path(args.output)
+            if output.exists():
+                raise FileExistsError("Evaluation output already exists; choose a new output filename")
+            report = evaluate_events(args.truth, args.events, args.duration_seconds, args.window_seconds)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with output.open("x", encoding="utf-8") as handle:
+                handle.write(json.dumps(report, indent=2))
+            print(json.dumps(report, indent=2))
+            return 0
+        if args.command == "check-dataset":
+            from .dataset_validation import validate_dataset
+
+            report = validate_dataset(args.data)
+            print(json.dumps(report, indent=2))
+            return 0 if report["valid"] else 1
+        if args.command == "extract-frames":
+            from .frame_extraction import extract_frames
+
+            print(json.dumps(extract_frames(args.video, args.output_dir,
+                                            args.interval_seconds, args.max_frames), indent=2))
+            return 0
+        if args.command == "annotate-frames":
+            from .frame_annotation import annotate_frames
+
+            print(json.dumps(annotate_frames(args.input_dir), indent=2))
+            return 0
+        if args.command == "prepare-dataset":
+            from .dataset_preparation import prepare_dataset
+
+            print(json.dumps(prepare_dataset(args.train, args.val, args.test, args.output_dir), indent=2))
+            return 0
+        if args.command in {"evaluate-models", "validate"}:
+            from .model_workflow import evaluate_models
+
+            report = evaluate_models(args.data, args.weights, args.output,
+                                     args.image_size, args.device, args.split)
+            print(json.dumps(report, indent=2))
+            return 0
+        if args.command in {"train-model", "train"}:
+            from .model_workflow import train_model
+
+            report = train_model(args.data, args.weights, args.output_dir, args.epochs,
+                                 args.image_size, args.batch, args.device)
+            print(json.dumps(report, indent=2))
+            return 0
+        if args.command == "menu":
+            from .workflow_menu import run_menu
+
+            return run_menu()
         if args.command == "compare":
             from .benchmark import compare_models
 
@@ -85,6 +180,11 @@ def main(argv=None) -> int:
                             boundary_margin=args.boundary_margin, track_expiry=args.track_expiry,
                             recovery_seconds=args.recovery_seconds, recovery_speed=args.recovery_speed,
                             recovery_distance=args.recovery_distance,
+                            class_names=tuple(args.classes),
+                            medium_dwell_seconds=args.medium_dwell_seconds,
+                            high_dwell_seconds=args.high_dwell_seconds,
+                            repeat_entry_count=args.repeat_entry_count,
+                            repeat_window_seconds=args.repeat_window_seconds,
                             max_frames=args.max_frames, save_video=not args.no_video,
                             cpu_threads=args.cpu_threads)
         controller = SessionController(settings, Zone.load(args.zone))

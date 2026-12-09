@@ -8,7 +8,7 @@ from streamlit.components.v1 import declare_component
 
 from bordershield.controller import ACTIVE, SessionController
 from bordershield.geometry import Zone
-from bordershield.records import Settings
+from bordershield.records import DEFAULT_CLASS_NAMES, Settings
 from bordershield.storage import EventRepository
 from bordershield.vision import VideoInput
 
@@ -46,7 +46,11 @@ def main():
                 source = int(st.number_input("Camera index", min_value=0, value=0, disabled=page_active))
             weights = st.text_input("Local model weights (.pt)", value="models/yolo26n.pt", disabled=page_active)
             data_dir = st.text_input("Local data directory", value="data", disabled=page_active)
-            confidence = st.slider("Person confidence", 0.05, 0.95, 0.35, disabled=page_active)
+            class_names = st.multiselect("Object classes", DEFAULT_CLASS_NAMES,
+                                          default=DEFAULT_CLASS_NAMES, disabled=page_active)
+            device = st.selectbox("Inference device", ["auto", "cpu", "cuda"],
+                                  disabled=page_active)
+            confidence = st.slider("Detection confidence", 0.05, 0.95, 0.35, disabled=page_active)
             image_size = st.selectbox("Inference size", [320, 480, 640, 960], index=0, disabled=page_active)
             st.caption("320 is the responsive CPU default. Higher sizes may detect smaller people but process more slowly.")
             cpu_threads = int(st.number_input("CPU inference threads", min_value=1, max_value=32,
@@ -59,6 +63,15 @@ def main():
                 expiry = st.number_input("Track state expiry (seconds)", min_value=0.1, value=1.0, disabled=page_active)
                 recovery = st.number_input("Continuity recovery window (seconds; 0 disables)",
                                            min_value=0.0, max_value=10.0, value=3.0, disabled=page_active)
+                medium_dwell = st.number_input("MEDIUM after in-zone seconds", min_value=0.1,
+                                               value=5.0, disabled=page_active)
+                high_dwell = st.number_input("HIGH after in-zone seconds", min_value=0.2,
+                                             value=15.0, disabled=page_active)
+                repeat_count = int(st.number_input("HIGH after repeated entries", min_value=2,
+                                                   value=3, step=1, disabled=page_active))
+                repeat_window = st.number_input("Repeated-entry window (seconds)", min_value=1.0,
+                                               value=60.0, disabled=page_active)
+            st.caption("Entry uses 3 of 5 bounding-box points inside. Animals stay LOW; people and vehicles may escalate.")
             signature = (kind, source)
             if st.button("Load first frame", disabled=page_active or source == ""):
                 try:
@@ -95,9 +108,14 @@ def main():
                 if not Path(weights).is_file():
                     raise FileNotFoundError("Choose existing local weights before starting")
                 settings = Settings(source, weights, data_dir, confidence=confidence,
-                                    image_size=image_size, fps_override=fps or None,
+                                    image_size=image_size, device=device, class_names=tuple(class_names),
+                                    fps_override=fps or None,
                                     boundary_margin=margin, track_expiry=expiry, save_video=save_video,
-                                    recovery_seconds=recovery, cpu_threads=cpu_threads)
+                                    recovery_seconds=recovery, cpu_threads=cpu_threads,
+                                    medium_dwell_seconds=medium_dwell,
+                                    high_dwell_seconds=high_dwell,
+                                    repeat_entry_count=repeat_count,
+                                    repeat_window_seconds=repeat_window)
                 controller = SessionController(settings, st.session_state.zone, lease_seconds=60)
                 st.session_state.controller = controller
                 controller.start()
@@ -116,7 +134,7 @@ def main():
             if (status.state in ACTIVE) != page_active:
                 st.rerun()
             st.subheader(status.state.capitalize())
-            st.caption(status.phase)
+            st.caption(f"{status.phase} · effective device: {status.selected_device}")
             a, b, c = st.columns(3)
             if a.button("Pause", disabled=status.state != "running"):
                 current.pause()
@@ -127,7 +145,7 @@ def main():
             metrics = st.columns(4)
             metrics[0].metric("Processed frames", status.frames)
             metrics[1].metric("Processing FPS", f"{status.processing_fps:.2f}")
-            metrics[2].metric("Entry events", status.events)
+            metrics[2].metric("Saved alerts", status.events)
             metrics[3].metric("RAM / CPU cores", f"{status.ram_mb:.0f} MB / {status.cpu_percent / 100:.1f}")
             if status.frames:
                 st.caption(f"Latest frame: {status.frame_latency_ms:.0f} ms · startup: {status.startup_seconds:.1f}s")
@@ -136,8 +154,11 @@ def main():
             if status.last_error:
                 st.error(status.last_error)
             if status.latest_event:
-                st.warning(status.latest_event["explanation"])
-                st.caption(f"Track {status.latest_event['track_id']} · source time {status.latest_event['source_time']:.2f}s")
+                st.warning(f"{status.latest_event.get('severity', 'LOW')} · "
+                           f"{status.latest_event.get('class_name', 'person')} · "
+                           f"{status.latest_event['explanation']}")
+                st.caption(f"Track {status.latest_event['track_id']} · source time "
+                           f"{status.latest_event['source_time']:.2f}s")
             if frame is not None:
                 st.image(frame, channels="BGR", width="stretch")
             st.caption(f"Session {status.session_id}. Closing this page stops unattended monitoring after 60 seconds.")
@@ -154,7 +175,17 @@ def main():
                 selected = st.selectbox("Session", ["All sessions"] + [s["session_id"] for s in sessions])
                 session_id = None if selected == "All sessions" else selected
                 events = repository.events(session_id)
-                st.dataframe([{key: row[key] for key in ("event_id", "source_time", "track_id", "zone_id", "explanation")}
+                classes = sorted({row.get("class_name", "person") for row in events})
+                severities = sorted({row.get("severity", "LOW") for row in events})
+                filters = st.columns(2)
+                selected_classes = filters[0].multiselect("Classes", classes, default=classes)
+                selected_severities = filters[1].multiselect("Severity", severities, default=severities)
+                events = [row for row in events
+                          if row.get("class_name", "person") in selected_classes
+                          and row.get("severity", "LOW") in selected_severities]
+                st.dataframe([{key: row.get(key, "person" if key == "class_name" else "LOW" if key == "severity" else "")
+                               for key in ("created_at", "severity", "class_name", "event_type",
+                                           "event_id", "source_time", "track_id", "zone_id", "explanation")}
                               for row in events], hide_index=True)
                 st.download_button("Export session JSON", repository.export(session_id),
                                    file_name="bordershield-events.json", mime="application/json")

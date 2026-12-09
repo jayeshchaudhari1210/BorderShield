@@ -102,7 +102,11 @@ class SessionController:
             engine = IntrusionEngine(self.status.session_id, self.zone,
                                      self.settings.boundary_margin, self.settings.track_expiry,
                                      self.settings.recovery_seconds, self.settings.recovery_speed,
-                                     self.settings.recovery_distance)
+                                     self.settings.recovery_distance,
+                                     self.settings.medium_dwell_seconds,
+                                     self.settings.high_dwell_seconds,
+                                     self.settings.repeat_entry_count,
+                                     self.settings.repeat_window_seconds)
             with self.lock:
                 self.status.phase = "Opening video source"
             source = self.source_factory(self.settings.source, self.settings.fps_override)
@@ -112,9 +116,12 @@ class SessionController:
                     self._latest = first_frame.image.copy()
                 self.status.phase = "Loading local model"
             tracker = self.tracker_factory(self.settings)
+            selected_device = getattr(tracker, "selected_device", self.settings.device)
             metadata = {"schema_version": 1, "session_id": self.status.session_id,
                         "settings": asdict(self.settings), "zone": self.zone.to_dict(),
-                        "source_fps": source.fps}
+                        "source_fps": source.fps, "selected_device": selected_device}
+            with self.lock:
+                self.status.selected_device = selected_device
             weights_path = Path(self.settings.weights)
             if weights_path.is_file():
                 with weights_path.open("rb") as weights_file:

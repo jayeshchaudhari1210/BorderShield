@@ -1,8 +1,12 @@
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import hypot, isfinite
 
-from .geometry import Zone
+from .geometry import Zone, box_sample_points
 from .records import Event, Frame, Point, Track
+
+VEHICLE_CLASSES = {
+    "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat",
+}
 
 
 @dataclass
@@ -14,6 +18,10 @@ class TrackState:
     size: Point
     velocity: Point = (0.0, 0.0)
     recovery: dict | None = None
+    inside_since: float | None = None
+    medium_alerted: bool = False
+    high_alerted: bool = False
+    entry_times: list[float] = field(default_factory=list)
 
 
 class IntrusionEngine:
@@ -25,15 +33,26 @@ class IntrusionEngine:
 
     def __init__(self, session_id: str, zone: Zone, margin: float = 0.005, expiry: float = 1.0,
                  recovery_seconds: float = 3.0, recovery_speed: float = 0.75,
-                 recovery_distance: float = 0.6):
-        if (not all(isfinite(v) for v in (margin, expiry, recovery_seconds, recovery_speed, recovery_distance))
+                 recovery_distance: float = 0.6, medium_dwell_seconds: float = 5.0,
+                 high_dwell_seconds: float = 15.0, repeat_entry_count: int = 3,
+                 repeat_window_seconds: float = 60.0):
+        if (not all(isfinite(v) for v in (margin, expiry, recovery_seconds, recovery_speed,
+                                          recovery_distance, medium_dwell_seconds,
+                                          high_dwell_seconds, repeat_window_seconds))
                 or not 0 <= margin < .5 or expiry <= 0 or recovery_seconds < 0
-                or recovery_speed <= 0 or recovery_distance <= 0):
+                or recovery_speed <= 0 or recovery_distance <= 0
+                or medium_dwell_seconds <= 0 or high_dwell_seconds <= medium_dwell_seconds
+                or type(repeat_entry_count) is not int or repeat_entry_count < 2
+                or repeat_window_seconds <= 0):
             raise ValueError("Invalid continuity settings")
         self.session_id, self.zone = session_id, zone
         self.margin, self.expiry = margin, expiry
         self.recovery_seconds = recovery_seconds
         self.recovery_speed, self.recovery_distance = recovery_speed, recovery_distance
+        self.medium_dwell_seconds = medium_dwell_seconds
+        self.high_dwell_seconds = high_dwell_seconds
+        self.repeat_entry_count = repeat_entry_count
+        self.repeat_window_seconds = repeat_window_seconds
         self.membership: dict[int, TrackState] = {}
         self.last_time = -1.0
 
@@ -62,14 +81,91 @@ class IntrusionEngine:
         x1, y1, x2, y2 = track.box
         return ((x1 + x2) / (2 * width), y2 / height), ((x2 - x1) / width, (y2 - y1) / height)
 
+    def _classify_track(self, track: Track, width: int, height: int) -> str:
+        samples = box_sample_points(track.box, width, height)
+        sides = [self.zone.classify(point, width, height, self.margin) for point in samples]
+        if sides.count("inside") >= 3:
+            return "inside"
+        if sides.count("outside") >= 3:
+            return "outside"
+        return "boundary"
+
     def _event(self, frame: Frame, track: Track, point: Point, recovery: dict | None = None):
+        object_name = track.class_name.replace("_", " ")
         event = Event(self.session_id, frame.source_time, track.track_id,
-                      self.zone.zone_id, track.confidence, point, frame.index, continuity=recovery)
+                      self.zone.zone_id, track.confidence, point, frame.index,
+                      explanation=f"{object_name.capitalize()} entered restricted zone (outside-to-inside transition).",
+                      continuity=recovery, class_name=track.class_name)
         if recovery:
             kind = "track ID change" if recovery["method"] == "spatial_handoff" else "observation gap"
             event = replace(event, event_type="possible_zone_entry",
-                            explanation=f"Person entry inferred after {kind}; bounded geometric continuity confirmed by at least two observations.")
+                            explanation=f"{object_name.capitalize()} entry inferred after {kind}; bounded geometric continuity confirmed by at least two observations.")
         return event
+
+    @staticmethod
+    def _can_escalate(track: Track) -> bool:
+        name = track.class_name.casefold()
+        return name == "person" or name in VEHICLE_CLASSES
+
+    def _behavior_event(self, frame: Frame, track: Track, point: Point,
+                        event_type: str, severity: str, explanation: str) -> Event:
+        return Event(self.session_id, frame.source_time, track.track_id, self.zone.zone_id,
+                     track.confidence, point, frame.index, event_type=event_type,
+                     explanation=explanation, class_name=track.class_name, severity=severity)
+
+    def _apply_alert_rules(self, frame: Frame, tracks: list[Track],
+                           events: list[Event]) -> list[Event]:
+        by_id = {track.track_id: track for track in tracks}
+        output = []
+        for event in events:
+            state = self.membership.get(event.track_id)
+            track = by_id.get(event.track_id)
+            if state is not None and track is not None:
+                state.entry_times = [t for t in state.entry_times
+                                     if frame.source_time - t <= self.repeat_window_seconds]
+                state.entry_times.append(frame.source_time)
+                if self._can_escalate(track) and len(state.entry_times) >= self.repeat_entry_count:
+                    suffix = "repeated zone entry"
+                    if event.continuity:
+                        event = replace(event, event_type="possible_repeated_entry",
+                                        severity="HIGH",
+                                        explanation=f"Possible {suffix}; continuity remains inferred.")
+                    else:
+                        event = replace(event, event_type="repeated_entry", severity="HIGH",
+                                        explanation=f"{track.class_name.capitalize()} made {len(state.entry_times)} zone entries within {self.repeat_window_seconds:g} seconds.")
+            output.append(event)
+
+        for track in tracks:
+            state = self.membership.get(track.track_id)
+            if state is None:
+                continue
+            width, height = frame.image.shape[1], frame.image.shape[0]
+            observed_side = self._classify_track(track, width, height)
+            if state.side != "inside" or observed_side != "inside":
+                state.inside_since = None
+                state.medium_alerted = False
+                state.high_alerted = False
+                continue
+            if state.inside_since is None:
+                state.inside_since = frame.source_time
+            if not self._can_escalate(track):
+                continue
+            dwell = frame.source_time - state.inside_since
+            point, _ = self._observation(track, *frame.image.shape[1::-1])
+            if dwell >= self.high_dwell_seconds and not state.high_alerted:
+                output.append(self._behavior_event(
+                    frame, track, point, "sustained_intrusion", "HIGH",
+                    f"{track.class_name.capitalize()} remained in the restricted zone for {dwell:.1f} seconds.",
+                ))
+                state.medium_alerted = True
+                state.high_alerted = True
+            elif dwell >= self.medium_dwell_seconds and not state.medium_alerted:
+                output.append(self._behavior_event(
+                    frame, track, point, "loitering", "MEDIUM",
+                    f"{track.class_name.capitalize()} remained in the restricted zone for {dwell:.1f} seconds.",
+                ))
+                state.medium_alerted = True
+        return output
 
     def update(self, frame: Frame, tracks: list[Track]) -> list[Event]:
         now = frame.source_time
@@ -139,11 +235,13 @@ class IntrusionEngine:
                                                 "distance_short_side": distance,
                                                 "started_source_time": now,
                                                 "confirmed_observations": 0,
-                                                "inferred": True})
+                                                "inferred": True},
+                                               old.inside_since, old.medium_alerted,
+                                               old.high_alerted, list(old.entry_times))
         events = []
         for track in tracks:
             point, size = observed[track.track_id]
-            side = self.zone.classify(point, width, height, self.margin)
+            side = self._classify_track(track, width, height)
             previous = transfers.get(track.track_id) or self.membership.get(track.track_id)
             if previous is not None and track.track_id not in transfers:
                 if now - previous.seen_time > self.expiry:
@@ -188,5 +286,9 @@ class IntrusionEngine:
                 if speed > self.recovery_speed:
                     velocity = (0.0, 0.0)
             self.membership[track.track_id] = TrackState(previous.side, previous.definite_time,
-                                                       now, point, size, velocity, recovery)
-        return events
+                                                       now, point, size, velocity, recovery,
+                                                       previous.inside_since, previous.medium_alerted,
+                                                       previous.high_alerted, list(previous.entry_times))
+        active = set(self.membership)
+        self.membership = {key: value for key, value in self.membership.items() if key in active}
+        return self._apply_alert_rules(frame, tracks, events)

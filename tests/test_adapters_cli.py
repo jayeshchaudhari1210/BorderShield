@@ -74,6 +74,31 @@ def test_cpu_budget_applies_after_library_setup_without_repeated_resets(monkeypa
     assert calls == [2]
 
 
+def test_tracker_resolves_selected_class_names_from_model_metadata(tmp_path, monkeypatch):
+    class Model:
+        names = {0: "person", 2: "car"}
+
+        def add_callback(self, *_):
+            pass
+
+    weights = tmp_path / "model.pt"
+    weights.write_bytes(b"local checkpoint")
+    monkeypatch.setitem(sys.modules, "torch",
+                        SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)))
+    monkeypatch.setitem(sys.modules, "ultralytics",
+                        SimpleNamespace(YOLO=lambda _: Model()))
+    settings = Settings("clip.avi", str(weights), str(tmp_path / "data"),
+                        class_names=("car", "person"))
+    tracker = YoloTracker(settings)
+    assert tracker.class_ids == [2, 0]
+    assert tracker.names == {0: "person", 2: "car"}
+
+    missing = Settings("clip.avi", str(weights), str(tmp_path / "data"),
+                       class_names=("dog",))
+    with pytest.raises(ValueError, match="missing from model weights: dog"):
+        YoloTracker(missing)
+
+
 def test_camera_disconnect_and_failed_open(monkeypatch):
     class Disconnected(CaptureWithoutTiming):
         def read(self):
