@@ -67,7 +67,7 @@ class Settings:
     data_dir: str = "data"
     confidence: float = 0.35
     image_size: int = 320
-    device: str = "cpu"
+    device: str = "auto"
     fps_override: float | None = None
     boundary_margin: float = 0.005
     track_expiry: float = 1.0

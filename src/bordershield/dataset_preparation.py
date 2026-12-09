@@ -6,7 +6,7 @@ from pathlib import Path
 
 import yaml
 
-from .dataset_validation import validate_dataset
+from .dataset_validation import TARGET_CLASSES, validate_dataset
 from .frame_annotation import _read_manifest
 
 SPLITS = ("train", "val", "test")
@@ -68,7 +68,8 @@ def prepare_dataset(train: list[str | Path], val: list[str | Path], test: list[s
     try:
         counts = {}
         for split in SPLITS:
-            counts[split] = {"sessions": len(assignments[split]), "images": 0, "person_boxes": 0,
+            counts[split] = {"sessions": len(assignments[split]), "images": 0, "boxes": 0,
+                             "class_boxes": {name: 0 for name in TARGET_CLASSES},
                              "reviewed_empty": 0}
             image_root = staging / "images" / split
             label_root = staging / "labels" / split
@@ -104,7 +105,12 @@ def prepare_dataset(train: list[str | Path], val: list[str | Path], test: list[s
                     label_lines = [line for line in source_label.read_text(encoding="utf-8").splitlines()
                                    if line.strip()]
                     counts[split]["images"] += 1
-                    counts[split]["person_boxes"] += len(label_lines)
+                    counts[split]["boxes"] += len(label_lines)
+                    for line in label_lines:
+                        class_id = int(line.split()[0])
+                        if not 0 <= class_id < len(TARGET_CLASSES):
+                            raise ValueError(f"Invalid target class ID {class_id} in {source_label}")
+                        counts[split]["class_boxes"][TARGET_CLASSES[class_id]] += 1
                     counts[split]["reviewed_empty"] += not label_lines
 
         config = {
@@ -112,7 +118,7 @@ def prepare_dataset(train: list[str | Path], val: list[str | Path], test: list[s
             "train": "images/train",
             "val": "images/val",
             "test": "images/test",
-            "names": {0: "person"},
+            "names": {index: name for index, name in enumerate(TARGET_CLASSES)},
         }
         data_yaml = staging / "data.yaml"
         with data_yaml.open("x", encoding="utf-8") as handle:

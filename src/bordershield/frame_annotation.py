@@ -1,6 +1,8 @@
 import csv
 from pathlib import Path
 
+from .dataset_validation import TARGET_CLASSES
+
 MANIFEST_FIELDS = (
     "image", "frame_index", "source_time_seconds", "image_sha256", "annotation_status",
 )
@@ -36,7 +38,7 @@ def annotate_frames(input_dir: str | Path) -> dict:
         raise ValueError("Frame manifest contains no images")
     labels_root = root / "labels"
     labels_root.mkdir(exist_ok=True)
-    window = "BorderShield person annotation"
+    window = "BorderShield object annotation"
     cv2.namedWindow(window, cv2.WINDOW_NORMAL)
     reviewed = 0
     try:
@@ -52,23 +54,28 @@ def annotate_frames(input_dir: str | Path) -> dict:
                 raise ValueError(f"Could not decode image: {row['image']}")
             height, width = image.shape[:2]
             boxes = []
+            active_class = 0
             while True:
                 canvas = image.copy()
-                for index, (x, y, box_width, box_height) in enumerate(boxes, start=1):
+                for index, (class_id, x, y, box_width, box_height) in enumerate(boxes, start=1):
                     cv2.rectangle(canvas, (x, y), (x + box_width, y + box_height), (0, 220, 80), 2)
-                    cv2.putText(canvas, f"Person {index}", (x, max(16, y - 5)),
+                    cv2.putText(canvas, f"{TARGET_CLASSES[class_id]} {index}", (x, max(16, y - 5)),
                                 cv2.FONT_HERSHEY_SIMPLEX, .5, (0, 220, 80), 1, cv2.LINE_AA)
-                instructions = "A: add person box  U: undo  C: clear  S: save boxes  E: reviewed empty  N: skip  Q: quit"
+                classes = "  ".join(f"{i + 1}:{name}" for i, name in enumerate(TARGET_CLASSES))
+                instructions = f"Class {active_class + 1}: {TARGET_CLASSES[active_class]} | {classes}"
+                instructions += " | A add box  U undo  C clear  S save  E empty  N skip  Q quit"
                 cv2.putText(canvas, instructions, (8, max(18, height - 12)),
                             cv2.FONT_HERSHEY_SIMPLEX, min(.5, max(.3, width / 1000)),
                             (255, 255, 255), 1, cv2.LINE_AA)
                 cv2.imshow(window, canvas)
                 key = cv2.waitKey(0) & 0xFF
-                if key == ord("a"):
+                if ord("1") <= key <= ord(str(len(TARGET_CLASSES))):
+                    active_class = key - ord("1")
+                elif key == ord("a"):
                     x, y, box_width, box_height = cv2.selectROI(
                         window, canvas, fromCenter=False, showCrosshair=True)
                     if box_width > 0 and box_height > 0:
-                        boxes.append((int(x), int(y), int(box_width), int(box_height)))
+                        boxes.append((active_class, int(x), int(y), int(box_width), int(box_height)))
                 elif key == ord("u"):
                     if boxes:
                         boxes.pop()
@@ -94,9 +101,9 @@ def annotate_frames(input_dir: str | Path) -> dict:
                 raise ValueError(f"Label path escapes input directory: {label_relative}")
             label_path.parent.mkdir(parents=True, exist_ok=True)
             lines = [
-                f"0 {(x + box_width / 2) / width:.6f} {(y + box_height / 2) / height:.6f} "
+                f"{class_id} {(x + box_width / 2) / width:.6f} {(y + box_height / 2) / height:.6f} "
                 f"{box_width / width:.6f} {box_height / height:.6f}"
-                for x, y, box_width, box_height in boxes
+                for class_id, x, y, box_width, box_height in boxes
             ]
             temporary = label_path.with_suffix(".txt.tmp")
             temporary.write_text("".join(line + "\n" for line in lines), encoding="utf-8")

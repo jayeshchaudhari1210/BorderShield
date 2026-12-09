@@ -10,7 +10,7 @@ import yaml
 
 from bordershield.cli import main, parser
 from bordershield.dataset_preparation import prepare_dataset
-from bordershield.dataset_validation import validate_dataset
+from bordershield.dataset_validation import TARGET_CLASSES, validate_dataset
 from bordershield.event_evaluation import evaluate_events
 from bordershield.frame_extraction import extract_frames
 from bordershield.vision import resolve_device
@@ -51,10 +51,10 @@ def test_prepare_dataset_preserves_session_splits_and_validates(tmp_path):
     assert validation["valid"]
     assert validation["splits"]["val"]["images"] == 1
     config = yaml.safe_load((tmp_path / "output" / "dataset" / "data.yaml").read_text())
-    assert config["names"] == {0: "person"}
+    assert config["names"] == dict(enumerate(TARGET_CLASSES))
 
 
-def test_dataset_validator_rejects_non_person_class(tmp_path):
+def test_dataset_validator_rejects_class_outside_target_set(tmp_path):
     root = tmp_path / "dataset"
     for split, pixel in zip(("train", "val", "test"), (10, 90, 180)):
         image_dir = root / "images" / split
@@ -62,16 +62,38 @@ def test_dataset_validator_rejects_non_person_class(tmp_path):
         image_dir.mkdir(parents=True)
         label_dir.mkdir(parents=True)
         assert cv2.imwrite(str(image_dir / "frame.jpg"), np.full((24, 32, 3), pixel, np.uint8))
-        (label_dir / "frame.txt").write_text("1 0.5 0.5 0.5 0.5\n", encoding="utf-8")
+        (label_dir / "frame.txt").write_text("6 0.5 0.5 0.5 0.5\n", encoding="utf-8")
     data = root / "data.yaml"
     data.write_text(yaml.safe_dump({
         "path": str(root), "train": "images/train", "val": "images/val",
-        "test": "images/test", "names": {0: "person"},
+        "test": "images/test", "names": dict(enumerate(TARGET_CLASSES)),
     }), encoding="utf-8")
 
     report = validate_dataset(data)
     assert not report["valid"]
-    assert any("class must be 0 (person)" in issue for issue in report["issues"])
+    assert any("class ID must be an integer" in issue for issue in report["issues"])
+
+
+def test_dataset_validator_accepts_target_class_ids(tmp_path):
+    root = tmp_path / "dataset"
+    for split, pixel in zip(("train", "val", "test"), (10, 90, 180)):
+        image_dir = root / "images" / split
+        label_dir = root / "labels" / split
+        image_dir.mkdir(parents=True)
+        label_dir.mkdir(parents=True)
+        assert cv2.imwrite(str(image_dir / "frame.jpg"), np.full((24, 32, 3), pixel, np.uint8))
+        (label_dir / "frame.txt").write_text("5 0.5 0.5 0.25 0.5\n", encoding="utf-8")
+    data = root / "data.yaml"
+    data.write_text(yaml.safe_dump({
+        "path": str(root), "train": "images/train", "val": "images/val",
+        "test": "images/test", "names": dict(enumerate(TARGET_CLASSES)),
+    }), encoding="utf-8")
+
+    report = validate_dataset(data)
+
+    assert report["valid"]
+    assert report["class_names"] == list(TARGET_CLASSES)
+    assert report["splits"]["test"]["boxes"] == 1
 
 
 def test_frame_extraction_creates_missing_parent(clip, tmp_path):

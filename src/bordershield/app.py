@@ -110,9 +110,16 @@ def _select_file(kind: str, data_dir: Path) -> tuple[str | None, str | None]:
         if not files:
             st.info(f"No local {kind} files found. Upload one to continue.")
             return None, None
+        options = list(files)
+        preferred_model = next(
+            (index for index, label in enumerate(options)
+             if kind == "model" and Path(label).name == "yolo26n.pt"),
+            0,
+        )
         label = st.selectbox(
             "Choose a video" if kind == "video" else "Choose model weights",
-            list(files),
+            options,
+            index=preferred_model,
             key=f"{kind}_library_selection",
         )
         selected = files[label]

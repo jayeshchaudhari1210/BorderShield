@@ -123,6 +123,20 @@ def test_camera_disconnect_and_failed_open(monkeypatch):
     assert instances[-1].closed
 
 
+def test_camera_requests_single_frame_buffer(monkeypatch):
+    calls = []
+
+    class BufferedCapture(CaptureWithoutTiming):
+        def set(self, property_id, value):
+            calls.append((property_id, value))
+            return True
+
+    monkeypatch.setattr(cv2, "VideoCapture", BufferedCapture)
+    source = VideoInput(0)
+    source.close()
+    assert calls == [(cv2.CAP_PROP_BUFFERSIZE, 1)]
+
+
 def test_model_comparison_same_inputs_and_warmup(clip, tmp_path, monkeypatch):
     calls = []
     class ComparedTracker(FakeTracker):
@@ -144,6 +158,9 @@ def test_model_comparison_same_inputs_and_warmup(clip, tmp_path, monkeypatch):
     assert [r["frames"] for r in result["results"]] == [5, 5]
     assert "no accuracy ranking" in result["evaluation"]
     assert all(r["inference_fps"] > 0 for r in result["results"])
+    assert all(r["class_observations"] == {"person": 5} for r in result["results"])
+    assert all(0 < r["frame_latency_ms"]["p50"] <= r["frame_latency_ms"]["p95"]
+               <= r["frame_latency_ms"]["max"] for r in result["results"])
 
 
 def test_cli_export_and_invalid_geometry(tmp_path, capsys):

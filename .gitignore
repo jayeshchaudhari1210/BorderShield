@@ -14,7 +14,7 @@ data/
 output/
 datasets/
 runs/
-models/
+# models/
 videos/
 *.pt
 *.onnx

@@ -5,9 +5,10 @@ from pathlib import Path
 
 IMAGE_SUFFIXES = {".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
 SPLITS = ("train", "val", "test")
+TARGET_CLASSES = ("person", "car", "motorcycle", "bus", "truck", "dog")
 
 
-def _read_dataset_config(path: Path) -> tuple[Path, dict]:
+def _read_dataset_config(path: Path) -> tuple[Path, dict, list[str]]:
     try:
         import yaml
     except ImportError as exc:
@@ -28,19 +29,24 @@ def _read_dataset_config(path: Path) -> tuple[Path, dict]:
     root = root.resolve()
     names = config.get("names")
     if isinstance(names, dict):
-        valid_names = names.get(0, names.get("0")) == "person" and len(names) == 1
+        try:
+            ordered_names = [names.get(index, names.get(str(index)))
+                             for index in range(len(names))]
+        except (TypeError, ValueError):
+            ordered_names = []
     elif isinstance(names, list):
-        valid_names = names == ["person"]
+        ordered_names = names
     else:
-        valid_names = False
-    if not valid_names:
-        raise ValueError("Dataset must define exactly one class: class 0 named 'person'")
-    return root, config
+        ordered_names = []
+    if (not ordered_names or len(ordered_names) > len(TARGET_CLASSES)
+            or tuple(ordered_names) != TARGET_CLASSES[:len(ordered_names)]):
+        raise ValueError("Dataset classes must be a contiguous prefix of: " + ", ".join(TARGET_CLASSES))
+    return root, config, ordered_names
 
 
 def validate_dataset(config_path: str | Path) -> dict:
     config_file = Path(config_path).expanduser().resolve()
-    root, config = _read_dataset_config(config_file)
+    root, config, ordered_names = _read_dataset_config(config_file)
     issues: list[str] = []
     split_data: dict[str, dict] = {}
     hashes: dict[str, str] = {}
@@ -128,8 +134,9 @@ def validate_dataset(config_path: str | Path) -> dict:
                 except ValueError:
                     issues.append(f"{split}: {context} contains a non-numeric value")
                     continue
-                if not math.isfinite(class_value) or class_value != 0:
-                    issues.append(f"{split}: {context} class must be 0 (person)")
+                if (not math.isfinite(class_value) or class_value != int(class_value)
+                        or not 0 <= class_value < len(config["names"])):
+                    issues.append(f"{split}: {context} class ID must be an integer from 0 to {len(config['names']) - 1}")
                     continue
                 if not all(math.isfinite(value) for value in box):
                     issues.append(f"{split}: {context} contains a non-finite box value")
@@ -157,6 +164,7 @@ def validate_dataset(config_path: str | Path) -> dict:
     return {
         "config": str(config_file),
         "dataset_root": str(root),
+        "class_names": ordered_names,
         "valid": not issues,
         "splits": split_data,
         "issues": issues,

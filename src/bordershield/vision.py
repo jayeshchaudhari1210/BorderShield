@@ -21,6 +21,10 @@ class VideoInput:
         if not self.cap.isOpened():
             self.cap.release()
             raise OSError("Could not open video source")
+        if self.camera and hasattr(self.cap, "set"):
+            # Avoid growing a queue of stale frames when inference is slower
+            # than the camera. Some OpenCV backends may ignore this hint.
+            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         raw_fps = self.cap.get(cv2.CAP_PROP_FPS)
         self.fps = fps_override or (raw_fps if isfinite(raw_fps) and raw_fps > 0 else None)
         self.index, self.last_time, self.origin = 0, -1.0, monotonic()
@@ -68,7 +72,7 @@ def resolve_device(requested: str) -> tuple[str, str]:
     if not available:
         raise RuntimeError("CUDA was requested, but the installed PyTorch build has no available CUDA device")
     index = 0 if requested == "cuda" else int(requested.split(":", 1)[1])
-    if index >= torch.cuda.device_count():
+    if index < 0 or index >= torch.cuda.device_count():
         raise RuntimeError(f"CUDA device index {index} is not available")
     return f"cuda:{index}", str(index)
 
