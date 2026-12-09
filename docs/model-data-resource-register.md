@@ -23,6 +23,17 @@ No public dataset or third-party checkpoint was downloaded for this review.
 | [CrowdHuman](https://www.crowdhuman.org/download.html) | The published terms limit use to non-commercial research/education and say not to distribute the images. Potentially useful for occlusion research, but not approved here; evaluate derivative-model and presentation/distribution implications before any use. |
 | [MOT20](https://motchallenge.net/data/MOT20/) | Published as CC BY-NC-SA 3.0, with possible additional original-source conditions. The locally available excerpt is used only for qualitative speed/detection-count checks; it is not labeled for this application and is not included in this repository. |
 
+### Platform listings checked
+
+These are discovery leads, not approved acquisitions. Listing metadata does not
+replace a version-specific rights and annotation review.
+
+| Listing | Observed metadata | Decision |
+|---|---|---|
+| [Person CCTV Dataset by Projects (Roboflow)](https://universe.roboflow.com/projects-l2904/person-cctv-dataset) | Search listing reports 1,800 images, four versions, a `person` class and CC BY 4.0. The project page could not be fetched in this review (HTTP 403), so the exact version, source media, annotations and license were not independently checked. | Potential scene-fit lead only. Do not download until the exact version and source-media terms are verified. |
+| [MOT20 on Hugging Face](https://huggingface.co/datasets/Lekim89/MOT20) | Mirror page describes pedestrian detection/tracking and the MOTChallenge structure. Its visible license field was blank; the card instructs users to follow the original MOTChallenge terms. It reports training annotations, but test ground truth is not publicly provided. | Prefer the original MOTChallenge source and terms. The existing local MOT20 test excerpt has no matching labels, so it cannot produce accuracy metrics. Do not download the mirror. |
+| [People Detection (Kaggle), version 1](https://www.kaggle.com/datasets/adilshamim8/people-detection) | Kaggle metadata declares CC BY-ND 4.0 and a 2,086,864,755-byte archive. Its description points to [Leo Ueno's Roboflow project](https://universe.roboflow.com/leo-ueno/people-detection-o4rdr); upstream image rights and exact source-version provenance still need independent review. | Do not use for training or derivative weights without resolving the NoDerivatives and upstream-rights issues. No download. |
+
 Before any acquisition or training, record the exact dataset/version, owner and
 source-media terms, license, permitted purpose, annotations/classes, split
 construction, attribution, checksum, and whether a trained model may be used or

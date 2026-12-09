@@ -53,18 +53,22 @@ hardware and source video; no real-time guarantee is made.
 ## Training and evaluation
 
 Training is optional and requires a permission-cleared, labelled dataset. The
-repository contains no dataset or weights. The guided menu and CLI can extract
-frames, manually annotate person boxes, build train/validation/test splits,
-check YOLO labels, evaluate local checkpoints and fine-tune from an existing
-local `.pt` file. The starter annotator and validator are **person-only**.
-Dataset and checkpoint files are never downloaded by these commands.
+repository does not track datasets or model weights. The guided menu and CLI can
+extract frames, manually annotate the six target classes, build
+train/validation/test splits, check YOLO labels, evaluate local checkpoints and
+fine-tune from an existing local `.pt` file. The validator accepts a nonempty
+prefix of the ordered classes person, car, motorcycle, bus, truck and dog. A
+person-only training dataset produces a person-only model. Dataset and
+checkpoint files are never downloaded by these commands.
 
 Keep complete recording sessions separated between train, validation and test.
 Use validation for decisions and hold the test split for final comparison.
 Detection metrics do not measure zone-entry quality; `score-events` separately
 compares exported crossing alerts with manually labelled entry times. Structural
 checks do not establish annotation quality, representative coverage or model
-accuracy. See [model fine-tuning](docs/model-fine-tuning.md) for the workflow.
+accuracy. See [model fine-tuning](docs/model-fine-tuning.md) for the workflow
+and the [model/data resource register](docs/model-data-resource-register.md) for
+provenance and dataset-license gates.
 
 Example:
 
@@ -78,8 +82,8 @@ Example:
   --output-dir /path/to/results/person-finetune
 ```
 
-Keep footage, labels, checkpoints and generated reports outside Git. The
-repository ignores `data/`, `datasets/`, `runs/`, `*.pt`, videos and databases.
+Keep footage, labels, checkpoints and generated reports outside Git. Check
+`git status` before every commit; ignore rules are not a substitute for review.
 Review the terms for all data and model weights before sharing.
 
 ## Docker
