@@ -82,3 +82,37 @@ matching the selected local excerpts were found in the inspected active
 `datasets/` and `data/` paths or the authorized prototype `data/` folder. Keep
 accuracy unmeasured until a human-labeled, clip-separated validation/test set is
 available.
+
+## Initial isolated CPU comparison
+
+Each checkpoint was measured in a fresh process on the first 60 frames of each
+clip, with 3 warm-up inferences, image size 640, confidence 0.35, CPU and 2 CPU
+threads. Environment: PyTorch `2.14.1+cpu`, Ultralytics `8.4.173`. This is one
+pass per model/clip, not a repeated or statistically supported ranking.
+
+“Decode + infer/track FPS” includes video reads and `YoloTracker.infer`, but not
+overlay rendering, evidence persistence or annotated-video encoding. “p95”
+is per-frame inference/tracking latency; RSS is peak process memory after model
+loading and includes runtime allocations. Person counts are tracked observations
+over 60 frames, not unique people or labeled true positives.
+
+| Clip | Checkpoint | Decode + infer/track FPS | p95 inference (ms) | Peak RSS (MiB) | Person observations |
+|---|---|---:|---:|---:|---:|
+| Wide plaza | YOLO26n | 9.64 | 116.4 | 527 | 738 |
+| Wide plaza | YOLO26s | 4.46 | 276.4 | 607 | 817 |
+| Wide plaza | YOLO26m | 1.76 | 617.8 | 734 | 787 |
+| Wide plaza | YOLO11n | 9.51 | 122.0 | 530 | 761 |
+| MEVA courtyard | YOLO26n | 9.14 | 124.1 | 524 | 69 |
+| MEVA courtyard | YOLO26s | 4.05 | 296.2 | 610 | 151 |
+| MEVA courtyard | YOLO26m | 1.72 | 635.2 | 686 | 282 |
+| MEVA courtyard | YOLO11n | 9.79 | 119.3 | 532 | 72 |
+| MOT20 street | YOLO26n | 12.76 | 86.0 | 493 | 482 |
+| MOT20 street | YOLO26s | 5.46 | 224.7 | 571 | 324 |
+| MOT20 street | YOLO26m | 2.18 | 543.3 | 675 | 453 |
+| MOT20 street | YOLO11n | 12.60 | 99.6 | 494 | 569 |
+
+Different observation counts are not evidence of better recall: the clips are
+unlabeled, the counts include tracking behavior, and no match-to-ground-truth
+was computed. No accuracy or model-superiority claim follows. Per-model repeats,
+the 320/640/960 input-size sweep, and a full-app processing smoke remain separate
+validation work.
