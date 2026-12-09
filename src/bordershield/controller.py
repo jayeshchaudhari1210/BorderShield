@@ -1,5 +1,6 @@
 import json
 import hashlib
+import logging
 from importlib.metadata import version
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -11,7 +12,7 @@ from collections import deque
 from .assessment import IntrusionEngine
 from .geometry import Zone
 from .records import Settings, Status
-from .storage import EventRepository, EvidenceManager
+from .storage import EventRepository, EvidenceManager, configure_app_logging
 from .vision import AnnotatedVideo, VideoInput, YoloTracker, annotate
 
 ACTIVE = {"starting", "running", "pausing", "paused", "stopping"}
@@ -23,7 +24,11 @@ class SessionController:
         self.settings, self.zone = settings, zone
         self.source_factory, self.tracker_factory = source_factory, tracker_factory
         self.lease_seconds = lease_seconds
-        self.status = Status(str(uuid4()))
+        session_name = settings.session_name or (
+            Path(settings.source).name if isinstance(settings.source, str)
+            else f"Camera {settings.source}"
+        )
+        self.status = Status(str(uuid4()), session_name=session_name)
         self.lock = Condition()
         self.thread: Thread | None = None
         self._stop = self._pause = False
@@ -87,14 +92,17 @@ class SessionController:
         resume_reset = False
         metadata = {}
         output = None
+        logger = logging.getLogger(__name__)
         try:
+            logger = configure_app_logging(self.settings.data_dir)
             import psutil
 
             process = psutil.Process()
             process.cpu_percent()
             repository = EventRepository(self.settings.data_dir)
             repository.create_session(self.status.session_id,
-                                      {"settings": asdict(self.settings), "zone": self.zone.to_dict()})
+                                      {"session_name": self.status.session_name,
+                                       "settings": asdict(self.settings), "zone": self.zone.to_dict()})
             registered = True
             output = repository.root / "sessions" / self.status.session_id
             output.mkdir(parents=True, exist_ok=False)
@@ -116,8 +124,12 @@ class SessionController:
                     self._latest = first_frame.image.copy()
                 self.status.phase = "Loading local model"
             tracker = self.tracker_factory(self.settings)
-            selected_device = getattr(tracker, "selected_device", self.settings.device)
+            selected_device = getattr(
+                tracker, "selected_device",
+                "cpu" if self.settings.device == "auto" else self.settings.device,
+            )
             metadata = {"schema_version": 1, "session_id": self.status.session_id,
+                        "session_name": self.status.session_name,
                         "settings": asdict(self.settings), "zone": self.zone.to_dict(),
                         "source_fps": source.fps, "selected_device": selected_device}
             with self.lock:
@@ -201,6 +213,8 @@ class SessionController:
                         break
         except Exception as exc:
             terminal = "failed"
+            logger.exception("Session %s (%s) failed",
+                             self.status.session_id, self.status.session_name)
             with self.lock:
                 self.status.last_error = f"{type(exc).__name__}: {exc}"
         finally:
@@ -210,6 +224,8 @@ class SessionController:
                         resource.close()
                     except Exception as exc:
                         terminal = "failed"
+                        logger.exception("Could not close session resource for %s",
+                                         self.status.session_id)
                         with self.lock:
                             self.status.last_error = self.status.last_error or f"Cleanup failed: {exc}"
             with self.lock:
@@ -220,11 +236,19 @@ class SessionController:
             def finalization_failed(message):
                 nonlocal terminal, result
                 terminal = "failed"
+                logger.error("Session %s (%s): %s", self.status.session_id,
+                             self.status.session_name, message)
                 with self.lock:
                     prior = self.status.last_error
                     self.status.last_error = f"{prior}; {message}" if prior else message
                     self.status.phase = "Failed"
                     result = asdict(replace(self.status, state=terminal))
+
+            if registered:
+                try:
+                    repository.write_session_findings_log(self.status.session_id)
+                except Exception as exc:
+                    finalization_failed(f"Could not save session findings log: {exc}")
 
             # Metadata failure must be reflected in the authoritative session row.
             # A database failure is also reflected in metadata where writing is possible.

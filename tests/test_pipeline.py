@@ -30,6 +30,7 @@ def test_full_clip_events_video_metadata(clip, tmp_path, zone):
     controller.start()
     status = controller.wait(10)
     assert status.state == "completed", status.last_error
+    assert status.session_name == clip.name
     assert status.frames == 12
     assert status.events == 1
     assert FakeTracker.instances[-1].closed
@@ -52,6 +53,13 @@ def test_full_clip_events_video_metadata(clip, tmp_path, zone):
     assert metadata["dimensions"] == [160, 120]
     assert metadata["output_fps"] == 10
     assert metadata["selected_device"] == "cpu"
+    assert metadata["session_name"] == clip.name
+    findings = json.loads((root / "findings.json").read_text())
+    assert findings["session_id"] == status.session_id
+    assert len(findings["events"]) == 1
+    assert findings["events"][0]["snapshot"].startswith(
+        f"sessions/{status.session_id}/snapshots/"
+    )
     assert metadata["settings"]["class_names"] == [
         "person", "car", "motorcycle", "bus", "truck", "dog",
     ]
@@ -235,6 +243,8 @@ def test_finalization_failures_preserve_events_and_report_failure(clip, tmp_path
     status = controller.wait(5)
     assert status.state == "failed"
     assert status.last_error
+    diagnostic_log = (tmp_path / "logs" / "application.log").read_text()
+    assert "Session " in diagnostic_log
     assert controller.stop()
     assert FakeTracker.instances[-1].closed
     repository = EventRepository(tmp_path)

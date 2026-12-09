@@ -82,8 +82,12 @@ class Settings:
     high_dwell_seconds: float = 15.0
     repeat_entry_count: int = 3
     repeat_window_seconds: float = 60.0
+    session_name: str | None = None
 
     def __post_init__(self):
+        if self.session_name is not None and (
+                not isinstance(self.session_name, str) or not self.session_name.strip()):
+            raise ValueError("Session name must be a nonempty string")
         if type(self.cpu_threads) is not int or not 1 <= self.cpu_threads <= 32:
             raise ValueError("CPU threads must be an integer from 1 to 32")
         if (not isinstance(self.class_names, (tuple, list)) or not self.class_names
@@ -141,3 +145,4 @@ class Status:
     frame_latency_ms: float = 0.0
     source_fps: float | None = None
     selected_device: str = "pending"
+    session_name: str = "Unnamed session"

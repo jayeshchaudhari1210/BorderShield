@@ -69,6 +69,23 @@ def test_path_escape_and_session_state(tmp_path):
     assert saved["details"]["result"]["last_error"] == "test"
 
 
+def test_session_name_and_findings_log_include_snapshot_metadata(tmp_path):
+    repo = EventRepository(tmp_path)
+    repo.create_session("session", {
+        "session_name": "presentation.mp4",
+        "settings": {"source": "/private/source/presentation.mp4"},
+    })
+    saved = EvidenceManager(repo).persist(event(), np.zeros((120, 160, 3), np.uint8))
+    path = repo.write_session_findings_log("session")
+
+    session = repo.sessions()[0]
+    log = json.loads(path.read_text(encoding="utf-8"))
+    assert session["session_name"] == "presentation.mp4"
+    assert path == tmp_path / "sessions" / "session" / "findings.json"
+    assert log["events"] == [json.loads(json.dumps(saved.to_dict()))]
+    assert log["events"][0]["snapshot"] == saved.snapshot
+
+
 def test_old_and_new_event_payloads_coexist_without_migration(tmp_path):
     repo = repository(tmp_path)
     old = replace(event(), schema_version=1)

@@ -1,8 +1,10 @@
 import json
+import logging
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from logging.handlers import RotatingFileHandler
 
 from .records import Event, utc_now
 
@@ -64,9 +66,32 @@ class EventRepository:
 
     def sessions(self) -> list[dict]:
         with self.connect() as db:
-            return [{"session_id": sid, "created_at": created, "state": state,
-                     "details": json.loads(payload)} for sid, created, state, payload in
-                    db.execute("SELECT * FROM sessions ORDER BY created_at DESC")]
+            sessions = []
+            for sid, created, state, payload in db.execute(
+                    "SELECT * FROM sessions ORDER BY created_at DESC"):
+                details = json.loads(payload)
+                settings = details.get("settings", {})
+                source = settings.get("source")
+                fallback_name = Path(source).name if isinstance(source, str) else (
+                    f"Camera {source}" if source is not None else sid
+                )
+                sessions.append({
+                    "session_id": sid,
+                    "session_name": details.get("session_name", settings.get("session_name", fallback_name)),
+                    "created_at": created,
+                    "state": state,
+                    "details": details,
+                })
+            return sessions
+
+    def write_session_findings_log(self, session_id: str) -> Path:
+        destination = self.evidence_path(f"sessions/{session_id}/findings.json")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"session_id": session_id, "events": self.events(session_id, limit=None)}
+        temporary = destination.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(payload, indent=2, allow_nan=False), encoding="utf-8")
+        temporary.replace(destination)
+        return destination
 
     def events(self, session_id: str | None = None, limit: int | None = 100,
                event_ids: list[str] | None = None) -> list[dict]:
@@ -128,3 +153,20 @@ class EvidenceManager:
                 destination.unlink(missing_ok=True)
             raise
         return saved
+
+
+def configure_app_logging(data_dir: str | Path) -> logging.Logger:
+    directory = Path(data_dir).expanduser().resolve() / "logs"
+    directory.mkdir(parents=True, exist_ok=True)
+    log_path = directory / "application.log"
+    logger = logging.getLogger("bordershield.application")
+    logger.setLevel(logging.INFO)
+    resolved = str(log_path.resolve())
+    if not any(getattr(handler, "baseFilename", None) == resolved for handler in logger.handlers):
+        handler = RotatingFileHandler(log_path, maxBytes=1_000_000, backupCount=3,
+                                      encoding="utf-8")
+        handler.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s %(message)s"
+        ))
+        logger.addHandler(handler)
+    return logger
