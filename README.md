@@ -1,4 +1,4 @@
-# BorderShield
+# BorderShield 
 
 Local person tracking, polygon entry alerts, snapshots and SQLite/JSON history.
 The Streamlit dashboard and CLI use the same engine. No cloud account is needed.
